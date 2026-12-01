@@ -793,6 +793,65 @@ def attach_capture(
         _save(order)
 
 
+def _extract_remote_capture(remote: dict[str, Any]) -> tuple[str, float | None]:
+    """从 PayPal `GET /v2/checkout/orders/{id}` 的返回里解析捕获证据。
+
+    之前 `get_order` 只回 `{order_id, status}`，capture_id 明明在
+    `purchase_units[0].payments.captures[0].id` 却被丢掉 —— 已付但缺 capture 证据的
+    历史订单因此无法自救。这里把 capture_id 和实扣金额抠出来（取第一个 purchase_unit）。
+    """
+    units = (remote or {}).get("purchase_units") or []
+    for unit in units:
+        payments = unit.get("payments") or {}
+        captures = payments.get("captures") or []
+        if captures:
+            capture = captures[0]
+            capture_id = str(capture.get("id") or "")
+            amount = None
+            try:
+                amount = float((capture.get("amount") or {}).get("value"))
+            except (TypeError, ValueError):
+                amount = None
+            return capture_id, amount
+    return "", None
+
+
+def backfill_capture_from_remote(order: OrderRecord) -> tuple[bool, str]:
+    """已付订单缺 capture 证据时的**唯一补偿入口**（幂等，读远端一次 + 写本地）。
+
+    背景：`attach_capture` 是 2026-12-01 b069853 才加到回跳回调里的；在此之前付款的订单
+    只有 `status=paid`、`capture_id=None`（capture 证据没落到订单上）。退款守卫会正确地
+    fail-closed 拒绝这类订单 —— 但钱确实扣过，应该能补回证据。
+
+    前提：order 已 paid 且 capture_id 为空，且仍有 paypal_token。查一次 PayPal 拿权威
+    capture，确认远端确实 COMPLETED 才写本地（绝不凭空造证据）。已补过 / 没 token /
+    远端不是 COMPLETED → 明确返回不动作原因。
+    """
+    if order.status != OrderStatus.PAID:
+        return False, f"仅在 paid 订单上补 capture（当前 {order.status.value}）"
+    if order.capture_id:
+        return False, "订单已有 capture_id，无需补录"
+    if not order.paypal_token:
+        return False, "订单没有 paypal_token，无法向 PayPal 查询捕获证据"
+
+    from app.services.paypal_gateway import get_paypal_gateway
+
+    try:
+        remote = get_paypal_gateway().get_order(order.paypal_token)
+    except Exception as exc:
+        return False, f"查询 PayPal 失败：{type(exc).__name__}: {exc}"
+
+    if str((remote or {}).get("status") or "") != "COMPLETED":
+        return False, f"远端状态为 {(remote or {}).get('status')}，未确认捕获完成，不补录"
+
+    capture_id, captured_amount = _extract_remote_capture(remote)
+    if not capture_id:
+        return False, "远端 COMPLETED 但响应里没有 captures 明细，无法取得 capture_id"
+
+    attach_capture(order, capture_id, captured_amount)
+    return True, f"已从 PayPal 回填 capture_id={capture_id}"
+
+
 def _paid_amount(order: OrderRecord) -> float:
     """该订单实际支付金额（老数据没有 captured_amount 时退回 order.total）。"""
     return (

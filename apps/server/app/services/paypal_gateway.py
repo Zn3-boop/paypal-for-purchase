@@ -117,14 +117,24 @@ class PayPalGateway:
             raise
 
     def get_order(self, order_id: str):
-        """查询订单当前状态（用于回调前校验）。"""
+        """查询订单当前状态 + 捕获证据（用于回调前校验 / 已付订单的 capture_id 回填）。
+
+        之前只回 {order_id, status}，把 purchase_units[0].payments.captures[0] 丢掉了；
+        而 capture_id 正是退款守卫的前提与 refund 路径参数。已付但缺 capture 证据的
+        历史订单，只能靠这里把 PayPal 权威 capture 拿回来，所以必须带上捕获明细。
+        """
         access_token = self._get_access_token()
         url = f"{self.base_url}/v2/checkout/orders/{order_id}"
         headers = {"Authorization": f"Bearer {access_token}"}
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=30) as resp:
             result = json.loads(resp.read().decode())
-        return {"order_id": result["id"], "status": result["status"]}
+        # 保留完整 purchase_units（capture_id / 实扣金额都在里面），供 capture 回填解析。
+        return {
+            "order_id": result["id"],
+            "status": result["status"],
+            "purchase_units": result.get("purchase_units") or [],
+        }
 
     def capture_order(self, order_id: str):
         access_token = self._get_access_token()

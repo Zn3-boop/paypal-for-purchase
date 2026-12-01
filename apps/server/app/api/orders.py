@@ -23,6 +23,7 @@ from app.services.group_purchase.audit_log import get_audit_logger, log_ownershi
 from app.services.group_purchase.order_query import answer_order_query, is_order_query
 from app.services.group_purchase.order_lifecycle import (
     OrderStatus,
+    backfill_capture_from_remote,
     cancel_order,
     get_order_record,
     list_order_records,
@@ -216,6 +217,46 @@ async def refund_existing_order(
         "status": order.status.value,
         "refunded_amount": order.refunded_amount,
         "refund_id": order.refund_id,
+        "message": msg,
+    }
+
+
+@router.post("/{order_id}/capture/reconcile")
+async def reconcile_order_capture(
+    order_id: str,
+    session_id: str = Query(...),
+):
+    """回填已付订单缺失的 capture 证据（历史订单补偿，幂等）。
+
+    场景：`attach_capture` 上线（b069853）之前付款的订单只有 status=paid、capture_id=None，
+    退款守卫会正确 fail-closed 拒绝。这里向 PayPal 查一次权威 capture（用订单上服务端写入的
+    paypal_token），确认远端 COMPLETED 才把 capture_id / 实扣金额补到本地 —— 绝不凭空造证据。
+    跨会话访问按归属校验拒（403），与其他资金入口一致。
+    """
+    order = get_order_record(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"订单不存在：{order_id}")
+    if order.session_id != session_id:
+        from app.services.group_purchase.audit_log import log_ownership_violation
+
+        log_ownership_violation(
+            session_id=order.session_id,
+            user_id=order.user_id,
+            actor="user",
+            order_id=order.order_id,
+            claimed_session_id=session_id,
+            actual_session_id=order.session_id,
+            surface="orders_capture_reconcile_api",
+        )
+        raise HTTPException(status_code=403, detail="无权操作该订单")
+
+    ok, msg = backfill_capture_from_remote(order)
+    return {
+        "ok": ok,
+        "order_id": order.order_id,
+        "status": order.status.value,
+        "capture_id": order.capture_id,
+        "captured_amount": order.captured_amount,
         "message": msg,
     }
 
