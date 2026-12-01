@@ -1,26 +1,33 @@
 """订单档案 API（H2/H3 模块）。
 
-Endpoints（H2 四个就够）：
+Endpoints（H2 四个就够 + 退款）：
   - GET  /api/v1/orders?session_id=...   → 档案页列表
   - GET  /api/v1/orders/{order_id}       → 详情（状态 + 金额 + 商品快照 + 关联审计事件）
-  - GET  /api/v1/orders/{order_id}/status→ 轻量轮询（状态 + 转移轨迹）
+  - GET  /api/v1/orders/{order_id}/status→ 轻量轮询（状态 + 转移轨迹；?reconcile=true 加一次远端探测）
   - POST /api/v1/orders/{order_id}/cancel→ 取消订单（paid 之前可取消）
+  - POST /api/v1/orders/{order_id}/refund→ 退款（paid 之后开放；逆向资金流，README 只展示不宣传）
 
 H4 提示（批 3）：order_id 查询接口设计成可独立调用，自然语言查单（query_order）
 直接复用 GET /orders/{order_id}/status，Agent 无需关心状态机内部。
+
+远端探测为什么放在 status 且默认关闭：PayPal 查单有速率限制，4s 轮询会打爆配额；
+所以 reconcile 是**按需触发**（用户点「核对支付状态」），并且只读——远端 COMPLETED 但本地
+仍 paying 时，唯一能落 paid 的路径仍是回跳 capture + 金额守卫，查单接口绝不顺带扣款。
 """
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.services.group_purchase.audit_log import get_audit_logger
+from app.services.group_purchase.audit_log import get_audit_logger, log_ownership_violation
 from app.services.group_purchase.order_query import answer_order_query, is_order_query
 from app.services.group_purchase.order_lifecycle import (
     OrderStatus,
     cancel_order,
     get_order_record,
     list_order_records,
+    probe_remote_state,
+    refund_order,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -82,14 +89,25 @@ async def get_order_detail(order_id: str, session_id: str = Query(...)):
 
 
 @router.get("/{order_id}/status")
-async def get_order_status(order_id: str, session_id: str = Query(...)):
-    """轻量轮询：status + updated_at + 转移轨迹（H4 自然语言查单直接复用）。"""
+async def get_order_status(
+    order_id: str,
+    session_id: str = Query(...),
+    reconcile: bool = Query(
+        False, description="按需向 PayPal 查询远端状态（只观测，不迁移本地状态）"
+    ),
+):
+    """轻量轮询：status + updated_at + 转移轨迹（H4 自然语言查单直接复用）。
+
+    `reconcile=true` 才做一次远端探测：用于「我明明付了钱为什么还显示 paying」的
+    人工核对。探测结果只进响应与审计（remote_order_probe / remote_probe_failed），
+    绝不在这里 capture 或改状态 —— 支付事实的唯一入口仍是回跳 capture + 金额守卫。
+    """
     order = get_order_record(order_id)
     if order is None:
         raise HTTPException(status_code=404, detail=f"订单不存在：{order_id}")
     if order.session_id != session_id:
         raise HTTPException(status_code=403, detail="无权访问该订单")
-    return {
+    result = {
         "order_id": order.order_id,
         "session_id": order.session_id,
         "status": order.status.value,
@@ -101,6 +119,104 @@ async def get_order_status(order_id: str, session_id: str = Query(...)):
         "transitions": order.transitions,
         # 支付窗口截止时间（paying 阶段才有值；过期判定由服务层惰性完成）
         "expires_at": order.expires_at,
+        # 逆向资金流（退款）可见字段
+        "refunded_amount": order.refunded_amount,
+        "refund_id": order.refund_id,
+        "refunded_at": order.refunded_at,
+        "capture_id": order.capture_id,
+    }
+    if reconcile:
+        try:
+            result["remote"] = probe_remote_state(order)
+        except Exception as exc:  # pragma: no cover - 探测异常不影响轮询本身
+            result["remote"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return result
+
+
+class RefundRequest(BaseModel):
+    """退款请求体：amount=None 表示退剩余可退全额（全额退款）。"""
+
+    amount: float | None = Field(
+        default=None,
+        description="退款金额（部分退款用）；留空表示退完剩余可退金额",
+        gt=0,
+    )
+    reason: str = Field(default="", max_length=500, description="退款原因（写入审计）")
+
+
+@router.post("/{order_id}/refund")
+async def refund_existing_order(
+    order_id: str,
+    session_id: str = Query(...),
+    payload: RefundRequest | None = None,
+):
+    """退款订单：仅 paid 之后开放（README 明确只在 paid 之后展示退款按钮）。
+
+    幂等：已 refunded / refund_pending 的订单重复退款 → 直接返回成功 + idempotent=True，
+    **不再调用 PayPal 退款 API**（防重复退款）。
+    cancelled ≠ 已付款退款：未付款的取消语义与退款不同，状态机也不允许
+    paid → cancelled（否则审计/对账分不清「没付钱取消」和「付完钱退款」）。
+    """
+    order = get_order_record(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"订单不存在：{order_id}")
+    if order.session_id != session_id:
+        # 跨会话退款 = 越权资金操作，按归属冲突留痕（写在订单真实归属的会话上）
+        log_ownership_violation(
+            session_id=order.session_id,
+            user_id=order.user_id,
+            actor="user",
+            order_id=order.order_id,
+            claimed_session_id=session_id,
+            actual_session_id=order.session_id,
+            surface="orders_refund_api",
+        )
+        raise HTTPException(status_code=403, detail="无权操作该订单")
+
+    if order.status == OrderStatus.REFUNDED:
+        return {
+            "ok": True,
+            "order_id": order.order_id,
+            "status": order.status.value,
+            "refunded_amount": order.refunded_amount,
+            "refund_id": order.refund_id,
+            "idempotent": True,
+            "message": "订单已全额退款（幂等返回，不重复调用退款 API）",
+        }
+    if order.status == OrderStatus.REFUND_PENDING:
+        return {
+            "ok": True,
+            "order_id": order.order_id,
+            "status": order.status.value,
+            "refunded_amount": order.refunded_amount,
+            "refund_id": order.refund_id,
+            "idempotent": True,
+            "message": "退款已在处理中（refund_pending），不重复提交",
+        }
+    if order.status != OrderStatus.PAID:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"拒绝退款:订单状态为 {order.status.value}，只有 paid 订单可退款"
+                "（未付款的取消是 cancelled，语义与退款不同）"
+            ),
+        )
+
+    amount = payload.amount if payload is not None else None
+    reason = payload.reason if payload is not None else ""
+    ok, msg = refund_order(
+        order,
+        amount=amount,
+        actor="user",
+        reason=reason,
+    )
+    return {
+        "ok": ok,
+        "order_id": order.order_id,
+        "status": order.status.value,
+        "refunded_amount": order.refunded_amount,
+        "refund_id": order.refund_id,
+        "message": msg,
     }
 
 

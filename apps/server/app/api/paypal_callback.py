@@ -36,14 +36,23 @@ from pydantic import BaseModel
 
 from app.core.config import get_settings
 from app.services.paypal_gateway import get_paypal_gateway
+from app.services.paypal_pending_store import get_pending_store
 from app.services.group_purchase.session_state import get_session, update_session
 
 router = APIRouter(prefix="/paypal", tags=["paypal"])
 logger = logging.getLogger(__name__)
 
-# order_id -> 业务上下文（进程内映射，演示级）
+# order_id -> 业务上下文（进程内 + JSONL 落盘，带 TTL）
 # PayPal 回跳只带 token，业务侧的 session_id / user_email 靠这张表还原。
-_PENDING_ORDERS: dict[str, dict[str, Any]] = {}
+# 为什么必须落盘：--reload / 崩溃会清空进程内 dict，回跳 URL 只带 token 时
+# 只能靠 session.order_id 反查（用户已开始新会话就会丢失）。
+# TTL 默认 1h（PENDING_ORDER_TTL_SECONDS）：支付窗口 30m，覆盖「走到一半离开」。
+# 生产化替换点：Redis `SET pending:{token} <json> EX 3600`，MutableMapping 接口不变。
+_PENDING_ORDERS = get_pending_store()
+try:  # 启动时清一次过期上下文；TTL 内的保留（用户可能还在支付流程里）
+    _PENDING_ORDERS.prune_expired()
+except Exception as exc:  # pragma: no cover - 清理失败不影响启动
+    logger.warning("pending order store prune failed: %s", exc)
 
 class CreateOrderRequest(BaseModel):
     amount: float  # 兼容旧客户端，不再信任该字段
@@ -109,9 +118,24 @@ def _wants_html(request: Request) -> bool:
 def _log_payment_completed(
     *, order_id: str, session_id: str, user_id: str, amount: float
 ) -> None:
-    """写 payment_completed 审计事件（失败不阻断支付主链路）。"""
+    """写 payment_completed 审计事件（失败不阻断支付主链路）。
+
+    幂等：同一订单已存在 payment_completed 时不重复写。这是「至少一次送达」语义
+    （浏览器可能重复回跳 / 用户刷新）下的应用层去重；生产化时同一约束下沉为
+    数据库唯一索引（session_id + event + order_id）。
+    """
     try:
-        from app.services.group_purchase.audit_log import log_payment_completion
+        from app.services.group_purchase.audit_log import (
+            get_audit_logger,
+            log_payment_completion,
+        )
+
+        if get_audit_logger().has_event(session_id, "payment_completed", order_id=order_id):
+            logger.info(
+                "idempotent: payment_completed already logged for order %s, skip",
+                order_id,
+            )
+            return
 
         log_payment_completion(
             session_id=session_id or "unknown",
@@ -535,6 +559,9 @@ async def create_order(req: CreateOrderRequest, request: Request):
         attach_paypal_token(order, result["order_id"])
         _PENDING_ORDERS[result["order_id"]] = {
             "session_id": req.session_id,
+            # 归属校验用：订单真实归属的会话（回跳 URL 里的 session_id 是「声称者」）
+            "order_session_id": order.session_id,
+            "business_order_id": order.order_id,
             "user_email": req.user_email,
             "item_name": req.item_name,
             "amount": cart_total,
@@ -609,15 +636,23 @@ async def paypal_callback(
     try:
         from app.services.group_purchase.order_lifecycle import (
             OrderStatus,
+            attach_capture,
             cancel_order,
             complete_payment,
+            find_order_by_paypal_token,
             get_order_record,
         )
 
         order = get_order_record(local_order_id) if local_order_id else None
 
-        # 进程重启（--reload / 崩溃）会清空 _PENDING_ORDERS：用回跳 URL 里的 session_id
-        # 反查业务订单兜底。必须校验 paypal_token 一致，否则可能把 A 订单的回调套到 B 订单上。
+        # 进程重启（--reload / 崩溃）会清空 _PENDING_ORDERS：优先按 paypal_token 反查
+        # 订单档案（服务端写入的绑定，与「谁在回跳」无关）；仍找不到再用 session_id 兜底。
+        if order is None:
+            order = find_order_by_paypal_token(token)
+            if order is not None:
+                local_order_id = order.order_id
+                logger.info("callback recovered order %s by paypal_token (pending map lost)", order.order_id)
+
         if order is None and session_id:
             session = get_session(session_id)
             candidate = getattr(session, "order_id", None) if session else None
@@ -630,6 +665,33 @@ async def paypal_callback(
 
         if order is None:
             raise HTTPException(status_code=409, detail="未找到对应的业务订单记录（local_order_id 缺失）")
+
+        # ---- 归属校验（H2）：回跳 URL 里的 session_id 只是「声称者」，必须与订单真实归属一致 ----
+        # 攻击场景：A 把回跳链接（含 token + 自己的 session_id）转发给 B，B 用自己的
+        # session_id 回跳 → 不校验的话，支付会落在 B 的会话上（张冠李戴）。
+        # 唯一可信来源：create_order 时服务端写入的 order.session_id（回跳 URL 可被改）。
+        claimed_session_id = session_id or ctx.get("session_id") or ""
+        owner_session_id = ctx.get("order_session_id") or order.session_id
+        if claimed_session_id and owner_session_id and claimed_session_id != owner_session_id:
+            from app.services.group_purchase.audit_log import log_ownership_violation
+
+            log_ownership_violation(
+                session_id=owner_session_id,
+                user_id=order.user_id,
+                actor="paypal_callback",
+                order_id=order.order_id,
+                claimed_session_id=claimed_session_id,
+                actual_session_id=owner_session_id,
+                surface="paypal_callback",
+                paypal_token=token,
+            )
+            # 拒绝在 capture 之前：绝不替别人的订单扣款，也不把归属信息泄漏给声称者
+            raise HTTPException(
+                status_code=409,
+                detail="订单归属校验失败：该订单不属于当前会话",
+            )
+        # 归属校验通过后，用可信的归属会话规范化后续审计写入（claimed == owner 时两者相同）
+        session_id = owner_session_id or session_id
 
         # 以订单记录为准还原用户身份，避免 _PENDING_ORDERS 丢失后审计写到 demo-user。
         user_id = ctx.get("user_email") or order.user_id or "demo-user"
@@ -682,6 +744,13 @@ async def paypal_callback(
 
         if capture_result["status"] == "COMPLETED":
             captured_amount = float(capture_result["amount"])
+            # 记录捕获证据（capture_id / 实扣金额）：退款守卫的第一前提 + 对账键
+            try:
+                attach_capture(
+                    order, capture_result.get("capture_id"), captured_amount
+                )
+            except Exception as exc:  # pragma: no cover - 证据登记失败不阻断支付
+                logger.warning("attach_capture failed for %s: %s", order.order_id, exc)
             logger.info(
                 "PayPal payment completed: order_id=%s business_order=%s, amount=%.2f, session_id=%s",
                 order_id, order.order_id, captured_amount, session_id
@@ -806,28 +875,64 @@ async def paypal_cancel(
 ):
     """用户在 PayPal 页面点击 Cancel，返回前端。状态机：paying → cancelled。"""
     ctx = _PENDING_ORDERS.get(token or "", {})
-    session_id = session_id or ctx.get("session_id") or ""
+    claimed_session_id = session_id or ctx.get("session_id") or ""
     local_order_id = ctx.get("local_order_id") or ""
 
     # H1：推进状态机 paying → cancelled（幂等：已 cancelled 则跳过）
     try:
+        from app.services.group_purchase.audit_log import log_ownership_violation
         from app.services.group_purchase.order_lifecycle import (
             OrderStatus,
             cancel_order,
+            find_order_by_paypal_token,
             get_order_record,
         )
         order = get_order_record(local_order_id) if local_order_id else None
-        # _PENDING_ORDERS 在进程重启后丢失时，按 session_id 兜底找回订单，
-        # 否则用户取消后订单会一直挂在 paying，订单档案页也会被 4s 轮询拖住。
-        if order is None and session_id:
-            session = get_session(session_id)
+        # pending 映射丢失（重启）时按 paypal_token 反查订单档案（服务端写入的绑定）
+        if order is None:
+            order = find_order_by_paypal_token(token or "")
+        # 再按 session_id 兜底找回订单，否则用户取消后订单会一直挂在 paying，
+        # 订单档案页也会被 4s 轮询拖住。
+        if order is None and claimed_session_id:
+            session = get_session(claimed_session_id)
             candidate = getattr(session, "order_id", None) if session else None
             order = get_order_record(candidate) if candidate else None
-        if order is not None and order.status in (OrderStatus.DRAFT, OrderStatus.CONFIRMED, OrderStatus.PAYING):
-            ok, msg = cancel_order(order, actor="paypal_callback", reason="用户在 PayPal 页面取消")
-            logger.info("PayPal cancel state machine: order=%s ok=%s msg=%s", order.order_id, ok, msg)
+
+        if order is not None:
+            # 归属校验：不能让别人凭 token 取消属于 A 的订单（撤销他人支付窗口）
+            owner_session_id = order.session_id
+            if claimed_session_id and owner_session_id and claimed_session_id != owner_session_id:
+                log_ownership_violation(
+                    session_id=owner_session_id,
+                    user_id=order.user_id,
+                    actor="paypal_cancel",
+                    order_id=order.order_id,
+                    claimed_session_id=claimed_session_id,
+                    actual_session_id=owner_session_id,
+                    surface="paypal_cancel",
+                    paypal_token=token or "",
+                )
+                logger.warning(
+                    "cancel rejected: order %s belongs to %s not %s",
+                    order.order_id, owner_session_id, claimed_session_id,
+                )
+            elif order.status in (
+                OrderStatus.DRAFT,
+                OrderStatus.CONFIRMED,
+                OrderStatus.PAYING,
+            ):
+                ok, msg = cancel_order(
+                    order, actor="paypal_callback", reason="用户在 PayPal 页面取消"
+                )
+                logger.info(
+                    "PayPal cancel state machine: order=%s ok=%s msg=%s",
+                    order.order_id, ok, msg,
+                )
     except Exception as exc:  # pragma: no cover - 取消不应因状态机异常而失败
         logger.warning("paypal_cancel state machine failed: %s", exc)
+
+    # 取消回跳的落地会话：用声称者的 session_id（取消是用户自己的浏览器操作）
+    session_id = claimed_session_id
 
     cancel_url = (
         f"{_frontend_for(session_id or "")}/?tab=shop&session_id={session_id}"

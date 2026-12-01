@@ -72,7 +72,30 @@ def _isolate_audit_store(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_pending_store(tmp_path, monkeypatch):
+    """Give every test fresh pending-payment JSONL stores + reset singletons.
+
+    `_PENDING_ORDERS` / `_PENDING_PAYMENTS` now persist to `data/pending_orders`
+    and `data/pending_payments`; without isolation, tokens registered by one test
+    would leak into the repo dir (and into other tests' callback recovery paths).
+    """
+    from app.api import payment as _payment_api
+    from app.services import paypal_pending_store as _pps
+
+    monkeypatch.setenv("PENDING_ORDER_STORE_DIR", str(tmp_path / "pending_orders"))
+    monkeypatch.setenv("PENDING_PAYMENT_STORE_DIR", str(tmp_path / "pending_payments"))
+    _pps._store = None
+    _payment_api._PENDING_PAYMENTS = _pps.PendingOrderStore(
+        path=tmp_path / "pending_payments" / "pending_payments.jsonl"
+    )
+    yield
+    _pps._store = None
+
+
+@pytest.fixture(autouse=True)
 def _isolate_order_store(tmp_path, monkeypatch):
+
+
     """Give every test a fresh order JSONL store and an empty in-memory registry.
 
     `_orders` is a process-wide dict; without clearing it, an order left in

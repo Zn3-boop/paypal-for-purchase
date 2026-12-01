@@ -26,8 +26,17 @@ from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/payment", tags=["payment"])
 
-# Demo-scoped in-memory continuation. Production must persist this across workers.
-_PENDING_PAYMENTS: dict[str, dict[str, str]] = {}
+# Demo-scoped continuation. 生产化必须跨 worker 共享（Redis / DB）。
+# 为什么换成 PendingOrderStore：纯内存 dict 在 --reload / 崩溃后清空，
+# 用户从 PayPal 回跳就再也找不到「待捕获」的会话；落盘 + TTL 后重启仍能恢复，
+# 且旧会话的审批上下文会自动过期（不再无限堆积）。
+from app.paths import data_dir
+from app.services.paypal_pending_store import PendingOrderStore
+
+_PENDING_PAYMENTS = PendingOrderStore(
+    path=data_dir("PENDING_PAYMENT_STORE_DIR", "pending_payments")
+    / "pending_payments.jsonl",
+)
 
 logger = logging.getLogger(__name__)
 

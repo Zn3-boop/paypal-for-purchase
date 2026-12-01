@@ -117,6 +117,38 @@ from .cart_modifier import (
     modify_cart_and_replan,
 )
 
+from .order_lifecycle import (
+    OrderStatus,
+    OrderRecord,
+    transition_order,
+    guard_refundable,
+    refund_order,
+    probe_remote_state,
+    find_order_by_paypal_token,
+)
+from .audit_log import (
+    log_ownership_violation,
+    log_refund_event,
+    log_remote_order_probe,
+    log_remote_probe_failed,
+)
+
+__all__ += [
+    # H. 订单生命周期（退款 / 远端事实探测 / 归属冲突）
+    "OrderStatus",
+    "OrderRecord",
+    "transition_order",
+    "guard_refundable",
+    "refund_order",
+    "probe_remote_state",
+    "find_order_by_paypal_token",
+    "log_ownership_violation",
+    "log_refund_event",
+    "log_remote_order_probe",
+    "log_remote_probe_failed",
+]
+
+
 __all__ += [
     # E2. 会话状态
     "GroupPurchaseSession",

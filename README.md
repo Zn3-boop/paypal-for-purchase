@@ -78,6 +78,43 @@ prevented from crossing it.
 - **订单查询只读** — natural-language order queries are read-only and session-ownership
   enforced by the server: a foreign `ord_xxx` in your question is answered“not found”, never
   leaked; queries never touch the state machine.
+- **退款是逆向资金流，只在 `paid` 之后开放** — `POST /api/v1/orders/{order_id}/refund`
+  （`amount` 留空 = 退剩余可退全额，传金额 = 部分退款）。守卫在本地先行，不依赖 PayPal 的
+  422 兜底：必须有 `capture_id`（钱确实扣过）、退款金额 ≤ 已支付金额 − 已退金额；
+  状态机走 `paid → refund_pending → refunded`，部分退款完成后回到 `paid` 并在
+  `refunded_amount` 里累计。**已 `refunded` / `refund_pending` 的订单重复退款直接幂等返回，
+  不再调用 PayPal 退款 API**（防重复打款）。语义上 `cancelled ≠ 退款`：
+  未付款的取消是 `cancelled`，状态机也不允许 `paid → cancelled`，否则审计对账分不清
+  「没付钱取消」和「付完钱退款」。三态资金流事件 `refund_initiated / refund_succeeded /
+  refund_failed` 全部落审计，`refund_id` 是逆向对账的业务键。
+- **订单归属校验（回跳/取消/退款三条入口）** — 回跳 URL 里的 `session_id` 只是「声称者」，
+  唯一可信来源是 `create_order` 时服务端写入订单档案的归属会话。跨会话认领一律 409 +
+  `order_ownership_violation` 审计（写在订单真实归属的会话上，记录 `claimed_session_id` /
+  `actual_session_id` / `surface`），并且**在 capture 之前就拒绝**——绝不替别人的订单扣款。
+- **远端事实探测是按需 + 只读的** — `GET /api/v1/orders/{order_id}/status?reconcile=true`
+  才向 PayPal 查一次远端状态（`remote_order_probe`，失败写 `remote_probe_failed`）。
+  查单接口**绝不 capture、不改状态**：远端 `COMPLETED` 但本地仍 `paying` 时，唯一能落
+  `paid` 的路径仍然是回跳 capture + 金额守卫。为什么默认关闭：PayPal 查单有速率限制，
+  4s 轮询会打爆配额，所以它是用户点「核对支付状态」时的一次性动作。
+- **待支付上下文会过期，也会跨重启恢复** — `_PENDING_ORDERS` / `_PENDING_PAYMENTS` 落在
+  `data/pending_orders/`、`data/pending_payments/` 的 append-only JSONL 上，默认
+  `PENDING_ORDER_TTL_SECONDS=3600`（读路径惰性判定，不引入常驻定时器），删除写墓碑行，
+  进程重启（`--reload` / 崩溃）后靠 `find_order_by_paypal_token` 从订单档案反查业务订单，
+  不再只依赖进程内映射。三件加固值得在面试里讲清：
+  ① **惰性清理 ≠ 文件瘦身** —— 读时过滤只改内存视图，磁盘上过期行 / 墓碑行仍会堆积，
+  因此每追加 `PENDING_ORDER_COMPACT_INTERVAL`（默认 200，`<=0` 关闭）条触发一次
+  **物理压缩**（重写只含存活记录的干净文件 + `os.replace` 原子替换，失败只告警并降级），
+  启动时也压缩一次；压缩挂在写路径，**绝不在回跳路径**。
+  ② **坏行不 crash** —— 掉电 / 中途被杀留下的半截 JSON 行，加载时逐行跳过 + 告警；
+  写入前先内存序列化 + `json.loads` 自检，不把坏行写出去。
+  ③ **单进程是强约束，且已有生产替换实现** —— append-only 文件 + 每进程一份内存索引，
+  **NOT multi-process safe**（多 worker 会导致 JSONL 行交错、索引互不可见）。生产实现已写好：
+  `app/services/pending_store_impl/redis_store.py` 的 `RedisPendingStore`（`SET ... EX` 主动过期、
+  无墓碑、无压缩、多实例共享 key 空间），**与 JSONL 版满足同一份 `MutableMapping` 契约**，
+  业务调用点零改动即可切换；`tests/test_pending_store_redis_impl.py` 用**同一组契约测试**
+  分别跑两个后端来证明一致性（Redis 用 in-process fake，CI 不依赖真实 Redis）。
+  上下文写入前用 pydantic 宽松定型（`extra="allow"`），校验失败保留原 dict 不阻塞支付主链路。
+  全部环境变量（含 TTL / 压缩阈值 / Redis URL）见 `apps/server/.env.example`。
 - **审计留痕不是装饰** — every decision above lands in an append-only JSONL audit timeline:
   constraint changes, plan generation, cart edits, review confirmation, each state-machine
   transition, payment completion and guardrail failures - the story of *why* money moved is
@@ -660,6 +697,15 @@ python scripts/satisfaction_golden.py   # 7/7 golden cases, exit 0; --json for C
 `docs/business_decomposition.md` is the one-page business decomposition —
 per-stage (input → processing → output → failure path → why) — so a judge can
 read the whole logic chain in one page instead of diffing this README.
+
+**Learning / interview material (money paths):** the refund, ownership, idempotency
+and pending-context work has a dedicated study guide —
+`docs/退款与归属校验_面试学习手册.md` — which pairs each design decision with the
+**verbatim code** it was implemented in (`order_lifecycle.refund_order` /
+`guard_refundable`, the `_ALLOWED_TRANSITIONS` refund branches, the callback
+ownership block, `PendingOrderStore`'s JSONL + lazy-TTL semantics), the test that
+locks it, and hands-on "now you change it" exercises with acceptance criteria.
+`docs/面试检验清单_ECV_PAYPAL.md` §8 (Q26–Q29) is the short spoken version.
 
 ## License
 

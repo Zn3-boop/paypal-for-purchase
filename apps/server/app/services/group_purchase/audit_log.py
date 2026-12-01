@@ -57,6 +57,19 @@ AuditEventType = Literal[
     # P1-3 检索限流（2026-11-15）：Channel3 返回 429 或被限流冷却拦截 → 降级本地目录。
     # 独立成事件，区别于 fallback_triggered —— 429 是「上游忙」的可恢复节流，不是故障
     "channel3_rate_limited",
+    # P0 订单归属（2026-12-01）：PayPal 回跳携带的 session_id 与订单归属不一致 →
+    # 拒绝 capture 并留痕。攻击场景：拿到别人的审批链接试图认领他人订单。
+    "order_ownership_violation",
+    # 退款链路（2026-12-01）：paid → refund_pending → refunded 的完整证据。
+    #   refund_initiated —— 已向 PayPal 提交退款请求（含 capture_id / 金额）
+    #   refund_succeeded —— 退款成功（含 refund_id / 实际退款金额）
+    #   refund_failed    —— 退款失败/被拒（订单回退 paid，可再次申请）
+    "refund_initiated",
+    "refund_succeeded",
+    "refund_failed",
+    # 用户主动查单时按需拉取远端事实（不改变本地状态，只留观测证据）
+    "remote_order_probe",
+    "remote_probe_failed",
 ]
 
 
@@ -226,6 +239,29 @@ class AuditLogger:
     
     def get_session_timeline(self, session_id: str) -> list[AuditLogEntry]:
         return self.get_logs(session_id=session_id, limit=200)
+
+    def has_event(
+        self,
+        session_id: str,
+        event: AuditEventType,
+        order_id: str | None = None,
+        *,
+        limit: int = 1000,
+    ) -> bool:
+        """该会话是否已存在某事件（可按 order_id 精确匹配）—— 幂等写审计的前置判断。
+
+        为什么需要：状态机层「目标状态 == 当前状态 → 静默放行」只能防止状态重复迁移，
+        挡不住「先写 payment_completed、再翻状态」这两步之间的重复回调/并发：
+        审计是 append-only，重复追加会让 payment_completed 计数不可信。
+
+        这是「至少一次送达」语义下的应用层兜底；生产化时同一约束会下沉为数据库
+        唯一索引（session_id + event + data->>'order_id'），这里只做进程内/磁盘查重。
+        """
+        entries = self.get_logs(session_id=session_id, event_type=event, limit=limit)
+        if order_id is None:
+            return bool(entries)
+        target = str(order_id)
+        return any(str(e.data.get("order_id") or "") == target for e in entries)
     
     def clear_session_cache(self, session_id: str) -> None:
         with self._lock:
@@ -692,3 +728,129 @@ def log_offer_recheck_failed(
             "message": message,
         },
     )
+
+
+def log_ownership_violation(
+    session_id: str,
+    user_id: str,
+    actor: str,
+    *,
+    order_id: str,
+    claimed_session_id: str,
+    actual_session_id: str,
+    surface: str,
+    paypal_token: str = "",
+) -> AuditLogEntry:
+    """写订单归属冲突事件（order_ownership_violation）。
+
+    记录在**订单真实归属的会话**上（而不是声称者的会话）：受害者需要看到
+    「有人拿着我的订单号/回跳链接试图认领」的证据；声称者那边不留痕也拿不到
+    任何订单信息。claimed/actual 两个字段保证审计可复算「谁声称、订单属于谁」。
+    """
+    logger = get_audit_logger()
+    return logger.log(
+        session_id=session_id,
+        user_id=user_id,
+        actor=actor,
+        event="order_ownership_violation",
+        data={
+            "order_id": order_id,
+            "claimed_session_id": claimed_session_id,
+            "actual_session_id": actual_session_id,
+            "surface": surface,
+            "paypal_token": paypal_token,
+        },
+    )
+
+
+def log_refund_event(
+    session_id: str,
+    user_id: str,
+    actor: str,
+    *,
+    event: Literal["refund_initiated", "refund_succeeded", "refund_failed"],
+    order_id: str,
+    amount: float,
+    capture_id: str = "",
+    refund_id: str = "",
+    refunded_total: float | None = None,
+    reason: str = "",
+    partial: bool = False,
+) -> AuditLogEntry:
+    """退款三态留痕：提交 / 成功 / 失败。
+
+    退款是**逆向资金流**，与正向 capture 同等证据等级：
+      - capture_id 证明「这笔钱原来确实扣过」；
+      - refund_id 是 PayPal 侧可对账的退款单号；
+      - partial 标记部分退款（金额 < 原支付金额），对账时需要单独轧账。
+    """
+    logger = get_audit_logger()
+    return logger.log(
+        session_id=session_id,
+        user_id=user_id,
+        actor=actor,
+        event=event,
+        data={
+            "order_id": order_id,
+            "amount": round(float(amount), 2),
+            "capture_id": capture_id,
+            "refund_id": refund_id,
+            "refunded_total": round(float(refunded_total), 2)
+            if refunded_total is not None else None,
+            "partial": bool(partial),
+            "reason": reason,
+        },
+    )
+
+
+def log_remote_order_probe(
+    session_id: str,
+    user_id: str,
+    actor: str,
+    *,
+    order_id: str,
+    local_status: str,
+    remote_status: str,
+    matched: bool,
+    detail: str = "",
+) -> AuditLogEntry:
+    """用户主动查单时的远端观测证据（remote_order_probe）。
+
+    主动查询**只观测、不迁移状态**：远端 COMPLETED 但本地仍 paying 时，
+    真正落 paid 的唯一入口仍是 PayPal 回跳的 capture + 金额守卫。
+    这样做避免「查单接口顺带扣款」这种副作用。
+    """
+    logger = get_audit_logger()
+    return logger.log(
+        session_id=session_id,
+        user_id=user_id,
+        actor=actor,
+        event="remote_order_probe",
+        data={
+            "order_id": order_id,
+            "local_status": local_status,
+            "remote_status": remote_status,
+            "matched": bool(matched),
+            "detail": detail,
+        },
+    )
+
+
+def log_remote_probe_failed(
+    session_id: str,
+    user_id: str,
+    actor: str,
+    *,
+    order_id: str,
+    error: str,
+) -> AuditLogEntry:
+    """远端探测失败（网络/凭据/超时）：诚实记录「这次没查到」，不假装匹配。"""
+    logger = get_audit_logger()
+    return logger.log(
+        session_id=session_id,
+        user_id=user_id,
+        actor=actor,
+        event="remote_probe_failed",
+        data={"order_id": order_id, "error": error},
+    )
+

@@ -3,6 +3,7 @@ import os
 import json
 import base64
 import logging
+import time
 import urllib.request
 import urllib.error
 
@@ -152,6 +153,103 @@ class PayPalGateway:
         except urllib.error.HTTPError as e:
             logger.error("Capture order error: %s", e.read().decode())
             raise
+
+    # ---- 退款（逆向资金流）-----------------------------------------------
+    # POST /v2/payments/captures/{capture_id}/refund 只接受「已捕获」的 capture_id，
+    # 因此退款前必须先有 capture 证据（order_lifecycle.guard_refundable 强制的同一前提）。
+    REFUND_MAX_ATTEMPTS = 3          # 1 次正常 + 2 次重试
+    REFUND_RETRY_BACKOFF_SECONDS = 0.5
+
+    def refund_capture(
+        self,
+        capture_id: str,
+        amount: float | None = None,
+        currency: str = "USD",
+        *,
+        request_id: str | None = None,
+    ) -> dict:
+        """对已捕获的支付发起退款（全额 / 部分）。
+
+        返回 ``{"refund_id", "status", "amount", "currency", "capture_id"}``；
+        refund_id 是 PayPal 侧可对账的退款单号（对账逆向流水必须落库）。
+
+        参数：
+          - amount=None 表示全额退款；本服务调用方始终显式传金额
+            （订单档案里已经有 captured_amount，显式金额可避免
+            「以为退全额、实际受 PayPal 默认影响」的对账歧义）。
+          - request_id：PayPal-Request-Id 幂等键。默认按
+            ``refund-{capture_id}-{分}`` 生成 —— 同一 capture 同一金额的重试
+            会被 PayPal 去重，不会重复退款；这层保护与本地
+            「refunded/refund_pending 幂等短路」构成双保险。
+
+        重试策略：网络错误 / 5xx 指数退避重试；4xx（参数错误、已退款、余额不足）
+        立即抛出，不做无意义重试 —— 退款失败必须让上层看到真实原因。
+        """
+        refund_cents: int | None = None
+        body: dict = {}
+        if amount is not None:
+            refund_cents = int(round(float(amount) * 100))
+            if refund_cents <= 0:
+                raise ValueError(f"refund amount must be > 0, got {amount}")
+            body = {
+                "amount": {
+                    "value": f"{refund_cents / 100:.2f}",
+                    "currency_code": currency,
+                }
+            }
+
+        idempotency_key = request_id or f"refund-{capture_id}-{refund_cents or 'full'}"
+        last_error: Exception | None = None
+        for attempt in range(1, self.REFUND_MAX_ATTEMPTS + 1):
+            try:
+                access_token = self._get_access_token()
+                url = f"{self.base_url}/v2/payments/captures/{capture_id}/refund"
+                headers = {
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                    "PayPal-Request-Id": idempotency_key,
+                }
+                req = urllib.request.Request(
+                    url, data=json.dumps(body).encode(), headers=headers, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    result = json.loads(resp.read().decode())
+                refund_amount = (result.get("amount") or {}).get("value")
+                logger.info(
+                    "Refund created: %s capture=%s status=%s amount=%s",
+                    result.get("id"), capture_id, result.get("status"), refund_amount,
+                )
+                return {
+                    "refund_id": result.get("id", ""),
+                    "status": result.get("status", ""),
+                    "amount": float(refund_amount) if refund_amount else 0.0,
+                    "currency": (result.get("amount") or {}).get("currency_code", currency),
+                    "capture_id": capture_id,
+                }
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode(errors="replace")
+                logger.error(
+                    "Refund error (attempt %d/%d, HTTP %s): %s",
+                    attempt, self.REFUND_MAX_ATTEMPTS, e.code, detail,
+                )
+                if 400 <= e.code < 500:
+                    raise
+                last_error = RuntimeError(f"refund HTTP {e.code}: {detail}")
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                logger.warning(
+                    "Refund network error (attempt %d/%d): %s",
+                    attempt, self.REFUND_MAX_ATTEMPTS, e,
+                )
+                last_error = e
+
+            if attempt < self.REFUND_MAX_ATTEMPTS:
+                time.sleep(self.REFUND_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+
+        assert last_error is not None
+        raise last_error
+
+    # 语义别名：调用方按「退款」理解更自然
+    refund = refund_capture
 
 
 _gateway_instance = None

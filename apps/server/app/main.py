@@ -55,6 +55,19 @@ async def lifespan(app: FastAPI):
             print(f"[on-startup] Restored {restored} session(s) from disk")
     except Exception as exc:
         print(f"[on-startup] Session restore skipped: {exc}")
+    try:
+        from app.services.paypal_pending_store import get_pending_store
+
+        restored = get_pending_store().reload()
+        # 启动即压缩：reload 只回收内存视图，compact_now() 才回收磁盘上的过期行 / 墓碑行。
+        # 这也是「事件驱动」的一部分（启动是一次事件），不需要常驻定时器。
+        compacted = get_pending_store().compact_now()
+        print(
+            f"[on-startup] Restored {restored} pending payment context(s); "
+            f"compacted store to {compacted} live record(s)"
+        )
+    except Exception as exc:
+        print(f"[on-startup] Pending payment restore skipped: {exc}")
     yield
 
 
