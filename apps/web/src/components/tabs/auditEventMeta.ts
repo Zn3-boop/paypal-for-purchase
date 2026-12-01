@@ -22,4 +22,11 @@ export const EVENT_META: Record<string, { icon: string; color: string; label: st
   offer_recheck_failed: { icon: '⛔', color: '#EF4444', label: '复核失败拦截', core: false },
   // P1-3 检索限流（2026-11-15）：上游 429 → 显式降级，冷却后自动恢复
   channel3_rate_limited: { icon: '⏳', color: '#FBBF24', label: '检索限流降级', core: false },
+  // 逆向资金流（退款）：与正向 capture 同等证据等级，三态全留痕
+  refund_initiated: { icon: '↩️', color: '#FBBF24', label: '退款提交', core: false },
+  refund_succeeded: { icon: '💸', color: '#A78BFA', label: '退款完成', core: false },
+  refund_failed: { icon: '⚠️', color: '#FB7185', label: '退款失败', core: false },
+  // 归属校验：跨会话资金操作被拒（只留痕，不阻断主链路可观测）
+  ownership_violation: { icon: '🛡️', color: '#EF4444', label: '归属校验拒绝', core: false },
+  remote_order_probe: { icon: '🔍', color: '#38BDF8', label: '远端事实探测', core: false },
 }

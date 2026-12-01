@@ -846,7 +846,8 @@ export async function removeCartItem(sessionId: string, itemId: string): Promise
 }
 
 // ===== Group purchase: order archive (H3) =====
-export type OrderStatus = 'draft' | 'confirmed' | 'paying' | 'paid' | 'cancelled' | 'expired'
+// 逆向资金流（退款）：paid 之后可退款，refund_pending 是异步过渡态、refunded 是终态。
+export type OrderStatus = 'draft' | 'confirmed' | 'paying' | 'paid' | 'cancelled' | 'expired' | 'refund_pending' | 'refunded'
 
 export interface OrderSummary {
   order_id: string
@@ -860,6 +861,10 @@ export interface OrderSummary {
   cancelled_reason?: string | null
   /** paying 的支付窗口截止时间（ISO8601）；超时后读接口会惰性迁移到 expired。 */
   expires_at?: string | null
+  /** 逆向资金流可见字段：累计已退金额 / PayPal 退款单号 / 退款完成时间。 */
+  refunded_amount?: number
+  refund_id?: string | null
+  refunded_at?: string | null
 }
 
 export interface OrdersResponse {
@@ -1036,6 +1041,53 @@ export async function modifyCart(sessionId: string, instruction: string): Promis
   if (!resp.ok) {
     const body = await resp.json().catch(() => null)
     throw new Error(detailMessage(body?.detail, `Modify cart failed: ${resp.status}`))
+  }
+  return await resp.json()
+}
+
+// ===== Group purchase: refund（逆向资金流，paid 之后开放）=====
+/**
+ * 退款响应。幂等场景（订单已 refunded / refund_pending 时重复提交）后端**直接返回成功
+ * + idempotent=true，不再调用 PayPal 退款 API**（防重复打款）。
+ */
+export interface RefundResponse {
+  ok: boolean
+  order_id: string
+  status: OrderStatus
+  refunded_amount: number
+  refund_id: string | null
+  message: string
+  idempotent?: boolean
+}
+
+/**
+ * 对已支付订单发起退款（全额 / 部分）。
+ *
+ * - `amount` 省略或 null → 退剩余可退全额；
+ * - 传入正数 → 部分退款（剩余可退继续由后端守卫控制）。
+ *
+ * 错误语义（前端只透传后端文案，不自己造判断）：
+ *   403 跨会话越权 / 409 非 paid 状态（cancelled ≠ 退款）/ 422 超额或无 capture 证据。
+ */
+export async function refundOrder(
+  orderId: string,
+  sessionId: string,
+  opts: { amount?: number | null; reason?: string } = {},
+): Promise<RefundResponse> {
+  const payload: Record<string, unknown> = {}
+  if (opts.amount != null) payload.amount = opts.amount
+  if (opts.reason) payload.reason = opts.reason
+  const resp = await fetch(
+    `${API_BASE}/orders/${encodeURIComponent(orderId)}/refund?session_id=${encodeURIComponent(sessionId)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => null)
+    throw new Error(detailMessage(body?.detail, `Refund failed: ${resp.status}`))
   }
   return await resp.json()
 }

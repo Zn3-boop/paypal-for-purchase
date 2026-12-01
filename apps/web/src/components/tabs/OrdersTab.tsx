@@ -3,6 +3,7 @@ import {
   fetchOrderDetail,
   fetchOrders,
   queryOrder,
+  refundOrder,
   type OrderDetail,
   type OrderQueryResponse,
   type OrderSummary,
@@ -19,9 +20,11 @@ type Props = {
 
 const STATUS_LABEL: Record<OrderStatus, string> = {
   draft: '待复核', confirmed: '已确认', paying: '支付中', paid: '已支付', cancelled: '已取消', expired: '已超时',
+  refund_pending: '退款处理中', refunded: '已退款',
 }
 const STATUS_COLOR: Record<OrderStatus, string> = {
   draft: '#FBBF24', confirmed: '#60A5FA', paying: '#C084FC', paid: '#34D399', cancelled: '#F87171', expired: '#94A3B8',
+  refund_pending: '#F59E0B', refunded: '#A78BFA',
 }
 const fmtUsd = (amount: number, currency: string) => `${currency === 'USD' ? '$' : ''}${amount.toFixed(2)}${currency === 'USD' ? '' : ` ${currency}`}`
 
@@ -192,6 +195,8 @@ export function OrdersTab({ sessionId, initialOrderId }: Props) {
                   fallback={order}
                   loading={!currentDetail && !detailError}
                   error={detailError}
+                  sessionId={sessionId}
+                  onRefresh={() => setListVersion(v => v + 1)}
                 />
               )}
             </div>
@@ -234,16 +239,59 @@ const sectionTitle = (text: string) => (
 )
 
 /** 详情：复用审计时间轴的 EVENT_META / EventDataSummary，保证同一事件在两处口径一致。 */
-function OrderDetailPanel({ detail, fallback, loading, error }: {
+function OrderDetailPanel({ detail, fallback, loading, error, sessionId, onRefresh }: {
   detail: OrderDetail | null
   fallback: OrderSummary
   loading: boolean
   error: string | null
+  sessionId: string
+  onRefresh: () => void
 }) {
+  const [refundBusy, setRefundBusy] = useState(false)
+  const [refundAmountText, setRefundAmountText] = useState('')
+  const [refundMsg, setRefundMsg] = useState<string | null>(null)
+  const [refundError, setRefundError] = useState<string | null>(null)
+
   const source = detail ?? fallback
   const items = detail?.items ?? []
   const transitions = detail?.transitions ?? []
   const auditEvents = detail?.audit_events ?? []
+
+  // 逆向资金流可见性：只有 paid 之后才有退款语义。剩余可退 = 原支付 − 累计已退（口径与后端守卫一致）。
+  const refundedAmount = Number(source.refunded_amount ?? 0)
+  const remaining = Math.max(0, Math.round((Number(source.total) - refundedAmount) * 100) / 100)
+  const canRefund = source.status === 'paid' && remaining > 0
+
+  /** 发起退款：留空 = 退剩余全额；填正数 = 部分退款。错误文案全部来自后端（403/409/422），前端不自造判断。 */
+  const handleRefund = async () => {
+    if (refundBusy) return
+    const trimmed = refundAmountText.trim()
+    let amount: number | null = null
+    if (trimmed) {
+      amount = Number(trimmed)
+      if (!Number.isFinite(amount) || amount <= 0) {
+        setRefundError('退款金额需为正数（留空则退剩余可退全额）')
+        return
+      }
+    }
+    setRefundBusy(true)
+    setRefundError(null)
+    setRefundMsg(null)
+    try {
+      const res = await refundOrder(source.order_id, sessionId, {
+        amount,
+        reason: '用户在订单档案发起退款',
+      })
+      const suffix = res.refund_id ? `（refund_id=${res.refund_id}）` : ''
+      setRefundMsg(`${res.message}${suffix}｜累计已退 ${fmtUsd(res.refunded_amount, source.currency)}`)
+      setRefundAmountText('')
+      onRefresh()
+    } catch (err) {
+      setRefundError(err instanceof Error ? err.message : '退款失败，请稍后再试')
+    } finally {
+      setRefundBusy(false)
+    }
+  }
 
   return (
     <div style={{ marginTop: 6, background: '#111827', border: '1px solid #374151', borderRadius: 8, padding: 12 }}>
@@ -256,7 +304,50 @@ function OrderDetailPanel({ detail, fallback, loading, error }: {
         <Meta label="方案" value={source.plan_id || '—'} />
         <Meta label="商品件数" value={String(detail?.items_count ?? items.length ?? '—')} />
         <Meta label="会话" value={source.session_id} mono />
+        {refundedAmount > 0 && (
+          <Meta label="累计已退" value={fmtUsd(refundedAmount, source.currency)} color="#A78BFA" />
+        )}
       </div>
+
+      {/* 逆向资金流入口：仅 paid 且尚有可退余额时开放；refunded / refund_pending 只读展示。 */}
+      {source.status === 'paid' || source.status === 'refund_pending' || source.status === 'refunded' ? (
+        <div style={{ marginTop: 10, padding: 9, background: '#0b1020', border: '1px solid #374151', borderRadius: 6 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9CA3AF', marginBottom: 6 }}>
+            退款（逆向资金流）· 剩余可退 {fmtUsd(remaining, source.currency)}
+          </div>
+          {canRefund ? (
+            <form
+              onSubmit={e => { e.preventDefault(); void handleRefund() }}
+              style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}
+            >
+              <input
+                value={refundAmountText}
+                onChange={e => { setRefundAmountText(e.target.value); setRefundError(null) }}
+                placeholder={`退款金额（留空=全额 ${fmtUsd(remaining, source.currency)}）`}
+                aria-label="退款金额"
+                inputMode="decimal"
+                style={{ width: 190, background: '#111827', border: '1px solid #374151', borderRadius: 6, padding: '6px 9px', color: '#E5E7EB', fontSize: 12 }}
+              />
+              <button
+                type="submit"
+                disabled={refundBusy}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #A78BFA', background: refundBusy ? '#1f2937' : '#4c1d95', color: '#EDE9FE', fontSize: 12, fontWeight: 700, cursor: refundBusy ? 'default' : 'pointer' }}
+              >
+                {refundBusy ? '退款中…' : '申请退款'}
+              </button>
+              <span style={{ fontSize: 10, color: '#6B7280' }}>提交后 PayPal 受理 ≠ 即时到账，状态先转「退款处理中」。</span>
+            </form>
+          ) : (
+            <div style={{ fontSize: 11, color: '#9CA3AF' }}>
+              {source.status === 'paid'
+                ? '无可退余额（可能已全额退款）。'
+                : `当前状态「${STATUS_LABEL[source.status]}」，退款已完成或处理中，无需重复提交。`}
+            </div>
+          )}
+          {refundMsg && <div style={{ color: '#D1FAE5', fontSize: 11, marginTop: 7 }}>💸 {refundMsg}</div>}
+          {refundError && <div style={{ color: '#FCA5A5', fontSize: 11, marginTop: 7 }}>⚠️ {refundError}</div>}
+        </div>
+      ) : null}
 
       {sectionTitle('状态机轨迹')}
       {transitions.length === 0 ? (
