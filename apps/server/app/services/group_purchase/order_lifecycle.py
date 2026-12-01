@@ -849,6 +849,18 @@ def backfill_capture_from_remote(order: OrderRecord) -> tuple[bool, str]:
         return False, "远端 COMPLETED 但响应里没有 captures 明细，无法取得 capture_id"
 
     attach_capture(order, capture_id, captured_amount)
+    # 回填本身要留痕：和当初那次 refund_failed（守卫 fail-closed）在时间轴上形成前后对照。
+    from app.services.group_purchase.audit_log import log_capture_backfilled
+
+    log_capture_backfilled(
+        session_id=order.session_id,
+        user_id=order.user_id,
+        actor="user",
+        order_id=order.order_id,
+        capture_id=capture_id,
+        captured_amount=captured_amount,
+        paypal_token=order.paypal_token or "",
+    )
     return True, f"已从 PayPal 回填 capture_id={capture_id}"
 
 

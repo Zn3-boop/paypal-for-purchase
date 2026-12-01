@@ -3,6 +3,7 @@ import {
   fetchOrderDetail,
   fetchOrders,
   queryOrder,
+  reconcileCapture,
   refundOrder,
   type OrderDetail,
   type OrderQueryResponse,
@@ -251,6 +252,7 @@ function OrderDetailPanel({ detail, fallback, loading, error, sessionId, onRefre
   const [refundAmountText, setRefundAmountText] = useState('')
   const [refundMsg, setRefundMsg] = useState<string | null>(null)
   const [refundError, setRefundError] = useState<string | null>(null)
+  const [reconcileBusy, setReconcileBusy] = useState(false)
 
   const source = detail ?? fallback
   const items = detail?.items ?? []
@@ -260,7 +262,10 @@ function OrderDetailPanel({ detail, fallback, loading, error, sessionId, onRefre
   // 逆向资金流可见性：只有 paid 之后才有退款语义。剩余可退 = 原支付 − 累计已退（口径与后端守卫一致）。
   const refundedAmount = Number(source.refunded_amount ?? 0)
   const remaining = Math.max(0, Math.round((Number(source.total) - refundedAmount) * 100) / 100)
-  const canRefund = source.status === 'paid' && remaining > 0
+  // 退款守卫前提：capture_id 证明「钱确实扣过」。历史订单（attach_capture 上线前付款）可能为空。
+  const captureId = source.capture_id ?? null
+  const needsCaptureBackfill = source.status === 'paid' && !captureId
+  const canRefund = source.status === 'paid' && !!captureId && remaining > 0
 
   /** 发起退款：留空 = 退剩余全额；填正数 = 部分退款。错误文案全部来自后端（403/409/422），前端不自造判断。 */
   const handleRefund = async () => {
@@ -293,6 +298,27 @@ function OrderDetailPanel({ detail, fallback, loading, error, sessionId, onRefre
     }
   }
 
+  /** 回填缺失的 capture 证据（历史订单补偿）：查一次 PayPal 权威 capture，确认 COMPLETED 才落本地。 */
+  const handleReconcileCapture = async () => {
+    if (reconcileBusy) return
+    setReconcileBusy(true)
+    setRefundError(null)
+    setRefundMsg(null)
+    try {
+      const res = await reconcileCapture(source.order_id, sessionId)
+      setRefundMsg(
+        res.capture_id
+          ? `${res.message}｜实扣 ${fmtUsd(res.captured_amount ?? source.total, source.currency)}，现在可以退款了`
+          : res.message,
+      )
+      onRefresh()
+    } catch (err) {
+      setRefundError(err instanceof Error ? err.message : '回填失败，请稍后再试')
+    } finally {
+      setReconcileBusy(false)
+    }
+  }
+
   return (
     <div style={{ marginTop: 6, background: '#111827', border: '1px solid #374151', borderRadius: 8, padding: 12 }}>
       {loading && !detail && <div style={{ color: '#9CA3AF', fontSize: 11 }}>加载订单详情…</div>}
@@ -315,6 +341,22 @@ function OrderDetailPanel({ detail, fallback, loading, error, sessionId, onRefre
           <div style={{ fontSize: 11, fontWeight: 700, color: '#9CA3AF', marginBottom: 6 }}>
             退款（逆向资金流）· 剩余可退 {fmtUsd(remaining, source.currency)}
           </div>
+          {needsCaptureBackfill && (
+            <div style={{ marginBottom: 8, padding: 8, background: '#1f1a0b', border: '1px solid #F59E0B55', borderRadius: 6 }}>
+              <div style={{ fontSize: 11, color: '#FDE68A', marginBottom: 6 }}>
+                这笔订单缺少扣款凭证（capture_id），退款守卫会拒绝——先向 PayPal 核实并恢复凭证。
+                只补证据、不改状态，远端确认已扣款才会落库。
+              </div>
+              <button
+                type="button"
+                onClick={() => { void handleReconcileCapture() }}
+                disabled={reconcileBusy}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #F59E0B', background: reconcileBusy ? '#1f2937' : '#78350f', color: '#FDE68A', fontSize: 12, fontWeight: 700, cursor: reconcileBusy ? 'default' : 'pointer' }}
+              >
+                {reconcileBusy ? '核实中…' : '恢复扣款凭证'}
+              </button>
+            </div>
+          )}
           {canRefund ? (
             <form
               onSubmit={e => { e.preventDefault(); void handleRefund() }}

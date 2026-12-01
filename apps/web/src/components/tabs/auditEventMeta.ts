@@ -29,4 +29,8 @@ export const EVENT_META: Record<string, { icon: string; color: string; label: st
   // 归属校验：跨会话资金操作被拒（只留痕，不阻断主链路可观测）
   ownership_violation: { icon: '🛡️', color: '#EF4444', label: '归属校验拒绝', core: false },
   remote_order_probe: { icon: '🔍', color: '#38BDF8', label: '远端事实探测', core: false },
+  remote_probe_failed: { icon: '⚠️', color: '#FB7185', label: '远端探测失败', core: false },
+  order_ownership_violation: { icon: '🛡️', color: '#EF4444', label: '归属校验拒绝', core: false },
+  // 历史订单补偿：已付但缺 capture 证据，从 PayPal 权威 capture 回填（只补证据、不改状态机）
+  capture_backfilled: { icon: '🧾', color: '#F59E0B', label: '扣款凭证回填', core: false },
 }

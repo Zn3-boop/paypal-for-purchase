@@ -70,6 +70,9 @@ AuditEventType = Literal[
     # 用户主动查单时按需拉取远端事实（不改变本地状态，只留观测证据）
     "remote_order_probe",
     "remote_probe_failed",
+    # 历史订单补偿（2026-12-01）：已付但 capture_id 缺失的订单，从 PayPal 权威 capture 回填。
+    # 只补证据、不改状态机，且必须在远端确认 COMPLETED 后才落库 —— 证据恢复，不是凭空造。
+    "capture_backfilled",
 ]
 
 
@@ -852,5 +855,38 @@ def log_remote_probe_failed(
         actor=actor,
         event="remote_probe_failed",
         data={"order_id": order_id, "error": error},
+    )
+
+
+def log_capture_backfilled(
+    session_id: str,
+    user_id: str,
+    actor: str,
+    *,
+    order_id: str,
+    capture_id: str,
+    captured_amount: float | None,
+    paypal_token: str,
+) -> AuditLogEntry:
+    """历史订单补偿：已付但 capture_id 缺失，从 PayPal 权威 capture 回填（capture_backfilled）。
+
+    只补证据、不改状态机：订单本就是 paid，回填的是退款守卫缺的那条「钱确实扣过」的
+    本地证据。必须在远端确认 COMPLETED 后才落库，与凭空造证据划清界限。
+    与当初那次 refund_failed（守卫 fail-closed）在时间轴上形成前后对照。
+    """
+    logger = get_audit_logger()
+    return logger.log(
+        session_id=session_id,
+        user_id=user_id,
+        actor=actor,
+        event="capture_backfilled",
+        data={
+            "order_id": order_id,
+            "capture_id": capture_id,
+            "captured_amount": round(float(captured_amount), 2)
+            if captured_amount is not None
+            else None,
+            "paypal_token": paypal_token,
+        },
     )
 

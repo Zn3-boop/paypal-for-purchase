@@ -192,3 +192,14 @@ async def test_reconcile_endpoint_backfills_and_cross_session_is_403(monkeypatch
     assert res["ok"] is True
     assert res["capture_id"] == "CAP-API"
     assert get_order_record(order.order_id).capture_id == "CAP-API"
+
+    # 回填本身留痕：capture_backfilled 出现在时间轴，与之前的 order_ownership_violation 形成对照。
+    backfills = [
+        e
+        for e in get_audit_logger().get_session_timeline("reconcile-owner")
+        if e.event == "capture_backfilled"
+    ]
+    assert len(backfills) == 1
+    assert backfills[0].data["order_id"] == order.order_id
+    assert backfills[0].data["capture_id"] == "CAP-API"
+    assert backfills[0].data["captured_amount"] == 69.99

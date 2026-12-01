@@ -865,6 +865,9 @@ export interface OrderSummary {
   refunded_amount?: number
   refund_id?: string | null
   refunded_at?: string | null
+  /** 捕获证据：退款守卫前提。历史订单可能为空（attach_capture 上线前付款），需回填。 */
+  capture_id?: string | null
+  captured_amount?: number | null
 }
 
 export interface OrdersResponse {
@@ -1088,6 +1091,32 @@ export async function refundOrder(
   if (!resp.ok) {
     const body = await resp.json().catch(() => null)
     throw new Error(detailMessage(body?.detail, `Refund failed: ${resp.status}`))
+  }
+  return await resp.json()
+}
+
+/** 回填已付订单缺失的 capture 证据（历史订单补偿，幂等）。
+ *
+ * 退款守卫要求 capture_id 证明「钱确实扣过」；attach_capture 上线前付款的订单只有
+ * status=paid、capture_id=null。这里向 PayPal 查一次权威 capture，确认 COMPLETED 才
+ * 落本地。跨会话访问后端返 403，文案透传。 */
+export interface ReconcileCaptureResponse {
+  ok: boolean
+  order_id: string
+  status: OrderStatus
+  capture_id: string | null
+  captured_amount: number | null
+  message: string
+}
+
+export async function reconcileCapture(orderId: string, sessionId: string): Promise<ReconcileCaptureResponse> {
+  const resp = await fetch(
+    `${API_BASE}/orders/${encodeURIComponent(orderId)}/capture/reconcile?session_id=${encodeURIComponent(sessionId)}`,
+    { method: 'POST' },
+  )
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => null)
+    throw new Error(detailMessage(body?.detail, `Capture reconcile failed: ${resp.status}`))
   }
   return await resp.json()
 }
