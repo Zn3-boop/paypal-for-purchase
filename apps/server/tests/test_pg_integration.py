@@ -203,3 +203,28 @@ def test_pg_idempotency_index_blocks_duplicate_status_change(real_pg) -> None:
             (sid,),
         ).fetchone()["c"]
     assert n == 1, f"唯一索引应挡住重复 order_status_changed，实际 {n} 行"
+
+
+def test_pg_pending_refund_lookup_filters_by_status(real_pg) -> None:
+    """阶段1演进：load_pending_refund_order_ids 精准查 refund_pending（扫 PG 非全量内存）。
+
+    验证对账主源切换的 PG 查询路径：只返回 status=refund_pending 的 order_id，
+    不带出 paid/refunded 订单（利用 idx_orders_status 索引精准过滤）。
+    """
+    sid = _uid()
+    with pg_store._connect() as conn:
+        for oid, status in ((f"{sid}_p1", "refund_pending"), (f"{sid}_p2", "paid")):
+            conn.execute(
+                """
+                INSERT INTO orders (order_id, session_id, user_id, total, currency,
+                                    status, created_at, updated_at, items, transitions)
+                VALUES (%s, %s, 'it', 100, 'USD', %s, 't', 't', '[]'::jsonb, '[]'::jsonb)
+                """,
+                (oid, sid, status),
+            )
+        conn.commit()
+
+    ids = pg_store.load_pending_refund_order_ids()
+    assert ids is not None, "PG 可用时应返回 order_id 列表（非 None）"
+    assert f"{sid}_p1" in ids, "应查出 refund_pending 订单"
+    assert f"{sid}_p2" not in ids, "不应查出 paid 订单（精准过滤）"

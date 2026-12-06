@@ -1397,6 +1397,29 @@ def settle_refund(
     return True, shift_reason
 
 
+def _load_pending_refund_ids_from_pg() -> list[str] | None:
+    """PG 可用时精准查待对账订单 id；否则返回 None（调用方降级全量扫内存）。
+
+    阶段1演进的对账主源切换（2026-12-06）：定时对账从「全量扫内存」升级为「PG 精准查」
+    （真实生产形态：定时任务扫数据库）。只返回 order_id 列表，settle 仍操作内存
+    OrderRecord —— 不破坏 JSONL 主链路。PG 未启用/查询失败一律返回 None 降级。
+    """
+    try:
+        from app.services.group_purchase.pg_store import (
+            load_pending_refund_order_ids,
+            pg_enabled,
+        )
+
+        if not pg_enabled():
+            return None
+        return load_pending_refund_order_ids()
+    except Exception as exc:
+        logger.warning(
+            "pg pending-refund lookup failed, falling back to memory scan: %s", exc
+        )
+        return None
+
+
 def reconcile_pending_refunds(
     *, query_api: Callable[[str], dict[str, Any]] | None = None
 ) -> int:
@@ -1407,10 +1430,19 @@ def reconcile_pending_refunds(
       - refund_initiated 有但 refund_id 无 → 查 capture 退款列表核对是否已实际退款。
     返回成功结算的订单数。查询失败 / 未到账的订单保持 refund_pending（不假装成功）。
     """
+    # 对账主源（阶段1演进）：PG 可用时精准查待对账订单（定时任务扫数据库，生产形态）；
+    # PG 不可用/查询失败 → 降级全量扫内存（demo/离线行为不变）。
+    pending_ids = _load_pending_refund_ids_from_pg()
     with _orders_lock:
-        pending = [
-            o for o in _orders.values() if o.status == OrderStatus.REFUND_PENDING
-        ]
+        if pending_ids is not None:
+            # PG 主源：只结算 PG 报告的 pending 订单，从内存注册表取同一对象，
+            # 保证 settle_refund 操作主链路 OrderRecord（transition_order/_save 写 JSONL）。
+            pending = [_orders[oid] for oid in pending_ids if oid in _orders]
+        else:
+            # 降级：无 PG（demo/离线/PG 故障）→ 全量扫内存，与改造前行为一致
+            pending = [
+                o for o in _orders.values() if o.status == OrderStatus.REFUND_PENDING
+            ]
 
     settled = 0
     for order in pending:

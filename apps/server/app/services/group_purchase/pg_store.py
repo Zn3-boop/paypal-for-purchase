@@ -198,6 +198,31 @@ def load_orders() -> list[dict[str, Any]]:
         return []
 
 
+def load_pending_refund_order_ids() -> list[str] | None:
+    """精准查待对账订单 id（status=refund_pending），供定时对账扫 PG 而非全量扫内存。
+
+    阶段1演进（2026-12-06）：对账从「全量扫内存」升级为「PG 精准查」（利用
+    idx_orders_status 索引），让 PG 从摆设副本变成有真实职责的组件（对账主源）。
+
+    返回 order_id 列表；PG 未启用 / 查询失败 → **None**（调用方降级全量扫内存，
+    demo / 离线行为完全不变）。只查 id、不构造 OrderRecord —— settle_refund 仍
+    操作内存注册表的同一对象，保证 transition_order/_save 写内存+JSONL 主链路
+    不被绕过（避免 PG 副本与主链路状态分裂）。
+    """
+    if not pg_enabled():
+        return None
+    try:
+        with _connect() as conn:
+            rows = conn.execute(
+                "SELECT order_id FROM orders WHERE status = 'refund_pending' "
+                "ORDER BY updated_at, order_id"
+            ).fetchall()
+        return [r["order_id"] for r in rows]
+    except Exception as exc:  # pragma: no cover - PG 故障降级，不抛出
+        logger.warning("load_pending_refund_order_ids failed: %s", exc)
+        return None
+
+
 # ============================================================
 # audit_events：追加写 + 按 session/event 过滤读
 # ============================================================

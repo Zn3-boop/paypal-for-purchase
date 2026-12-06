@@ -229,6 +229,27 @@ def test_load_orders_returns_dict_rows(fake_pg) -> None:
     assert len(result) == 2
     assert result[1]["status"] == "paid"
     assert fake_pg.cursor.sqls[-1].startswith("SELECT * FROM orders ORDER BY")
+
+
+# ============================================================
+# 对账主源切换（阶段1演进）：load_pending_refund_order_ids
+# ============================================================
+
+
+def test_load_pending_refund_ids_queries_by_status(fake_pg) -> None:
+    """PG 可用：精准查 status=refund_pending 的 order_id（对账扫 PG 非全量内存）。"""
+    fake_pg.cursor.rows = [{"order_id": "ord_p1"}, {"order_id": "ord_p2"}]
+    ids = pg_store.load_pending_refund_order_ids()
+    assert ids == ["ord_p1", "ord_p2"]
+    # SQL 精准过滤 refund_pending（利用 idx_orders_status 索引），非全量 SELECT *
+    assert "status = 'refund_pending'" in fake_pg.cursor.sqls[-1]
+
+
+def test_load_pending_refund_ids_degrades_without_pg(monkeypatch) -> None:
+    """PG 不可用：返回 None（调用方降级全量扫内存，demo/离线行为不变）。"""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert pg_store.load_pending_refund_order_ids() is None
+
 # ============================================================
 # 审计：append + insert_audit_if_absent 三态
 # ============================================================
