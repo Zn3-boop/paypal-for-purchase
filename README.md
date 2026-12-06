@@ -11,6 +11,31 @@ Zero credentials required to run: `PAYMENT_MODE=mock` runs the full pipeline (ap
 create -> capture) against a mock PayPal client. Flip to `real` with sandbox credentials and
 the same flow hits `api-m.sandbox.paypal.com`.
 
+## Reverse money flow: a refund is NOT instant settlement
+
+The hardest correctness problem here isn't paying — it's **refunding**. A PayPal refund API
+returning `200 + refund_id` only means PayPal **accepted** the request, not that money actually
+settled. Treating "accepted" as "settled" creates phantom refunds: the audit says refunded,
+the money never moved.
+
+So the refund path is rebuilt around a single convergence point, `settle_refund`, reached by
+three independent entries (inline / webhook / scheduled reconciliation). It re-verifies the
+real PayPal status and migrates to `refunded|paid` **only** on `status=COMPLETED`:
+
+- **Accepted ≠ settled**: `refund_order` stops at `refund_pending`; `refunded_amount` is
+  accumulated and `refund_succeeded` written **only** once PayPal confirms `COMPLETED`.
+- **Two-layer idempotency**: application-level status short-circuit + a real DB unique index
+  `idx_audit_idempotency` with `ON CONFLICT DO NOTHING` (verified on real PostgreSQL 18).
+- **Signed webhooks**: the refund webhook verifies PayPal's `verify-webhook-signature`
+  (401 on failure); even if that's misconfigured, `settle_refund` re-queries PayPal before
+  settling — a forged callback triggers at most one harmless query, zero financial loss.
+- **Compensation loop**: if the refund API call fails/crashes before we capture `refund_id`,
+  we probe PayPal's refund list for that capture — never blindly revert to `paid`.
+
+Verified against **real PayPal sandbox** (refund `2S712513YF487390X`, $16.00 settled) and
+**real PostgreSQL 18** (6/6 integration tests). Full design, tests and honest trade-offs:
+[`docs/退款异步结算_交付总结.md`](docs/退款异步结算_交付总结.md).
+
 ## Judge path (about 3 minutes, all in the web UI)
 
 The app has three panels: **选购方案 / Plans**, **审计时间轴 / Audit**, **订单档案 / Orders**.

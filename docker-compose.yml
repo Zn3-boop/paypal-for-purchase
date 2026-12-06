@@ -40,5 +40,23 @@ services:
       server:
         condition: service_healthy
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: ecv-postgres
+    environment:
+      POSTGRES_USER: ecv
+      POSTGRES_PASSWORD: ecv_demo
+      POSTGRES_DB: ecv_paypal
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecv -d ecv_paypal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   server-data:
+  pg-data:

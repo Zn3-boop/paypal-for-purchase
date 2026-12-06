@@ -25,6 +25,7 @@ P0 HITL 修复 2026-10-31：create_order 不信任前端传入的 amount，强�
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -949,4 +950,134 @@ async def paypal_cancel(
         "status": "CANCELLED",
         "message": "用户取消支付",
         "redirect_url": cancel_url
+    }
+
+
+@router.post("/refund/webhook")
+async def paypal_refund_webhook(request: Request):
+    """退款 webhook：核验 PayPal 真实终态后结算 refund_pending 订单。
+
+    生产 async 结算语义的三个入口之一（另两个：refund_order 内联 settle、
+    reconcile_pending_refunds 对账任务），三者收敛到 order_lifecycle.settle_refund。
+
+    异步语义：PayPal 退款受理（200 + refund_id）≠ 到账，本端点不信任 webhook 自带的
+    status 字段，而是把 refund_id 交给 settle_refund —— 后者会向 PayPal GET refund
+    详情二次核验，只有远端 status=COMPLETED 才迁移 refunded|paid。
+
+    生产验签（2026-12-06 已实现）：设 PAYPAL_WEBHOOK_VERIFY=true + PAYPAL_WEBHOOK_ID
+    后，本端点会调 PayPal /v1/notifications/verify-webhook-signature 校验
+    paypal-transmission-* 签名头，验签失败直接 401，只信验签通过后的 payload。
+    默认关闭（demo / 现有测试兼容），mock 模式强制放行。
+
+    纵深防御（验签之外的第二道）：无论验签开关，settle_refund 结算前必向 PayPal
+    二次查证真实终态（get_refund，只认 COMPLETED）。伪造回调最多触发一次「查证」
+    ——查不到 COMPLETED 就不会结算，无法凭空把未退款订单变成 refunded，资损为零。
+    生产仍建议再叠 IP allowlist。
+    """
+    raw = await request.body()
+    try:
+        payload = json.loads(raw.decode())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无效 JSON:{exc}")
+
+    # ---- webhook 签名校验（生产开启 PAYPAL_WEBHOOK_VERIFY=true）----
+    # 只信验签通过的 payload。验签关闭（demo / 现有测试）时放行，但纵深防御仍在：
+    # settle_refund 结算前必向 PayPal 二次查证真实终态，伪造回调最多触发一次无害查询，
+    # 资损为零。生产上线前补 PAYPAL_WEBHOOK_ID + PAYPAL_WEBHOOK_VERIFY=true 即可启用。
+    settings = get_settings()
+    mode = (getattr(settings, "paypal_mode", "") or "").lower()
+    verify_on = bool(getattr(settings, "paypal_webhook_verify", False)) and bool(
+        getattr(settings, "paypal_webhook_id", "")
+    )
+    if verify_on and mode != "mock":
+        gateway = get_paypal_gateway()
+        verified, verify_status = gateway.verify_webhook_signature(
+            raw, dict(request.headers.items()), webhook_id=settings.paypal_webhook_id
+        )
+        if not verified:
+            logger.warning(
+                "refund webhook signature verify FAILED (%s) refund_id=%s",
+                verify_status,
+                (payload.get("resource") or {}).get("id", ""),
+            )
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "status": "invalid_webhook_signature",
+                    "verification_status": verify_status,
+                    "message": "webhook 签名校验失败，拒绝处理",
+                },
+            )
+        logger.info("refund webhook signature verified (%s)", verify_status)
+    else:
+        logger.info(
+            "refund webhook signature check skipped (verify=%s mode=%s)",
+            getattr(settings, "paypal_webhook_verify", False),
+            mode,
+        )
+
+    resource = payload.get("resource") or {}
+    refund_id = str(resource.get("id") or payload.get("refund_id") or "")
+    capture_id = str(resource.get("capture_id") or payload.get("capture_id") or "")
+    if not refund_id:
+        raise HTTPException(status_code=400, detail="缺少 refund id（resource.id）")
+
+    from app.services.group_purchase.order_lifecycle import (
+        OrderStatus,
+        list_order_records,
+        settle_refund,
+    )
+
+    # 反查 refund_pending 订单：优先 capture_id 匹配，回退 refund_id（受理时已落订单）
+    order = None
+    for candidate in list_order_records():
+        if candidate.status != OrderStatus.REFUND_PENDING:
+            continue
+        if capture_id and candidate.capture_id == capture_id:
+            order = candidate
+            break
+        if not capture_id and candidate.refund_id == refund_id:
+            order = candidate
+            break
+    if order is None:
+        return {
+            "ok": False,
+            "refund_id": refund_id,
+            "reason": "no matching refund_pending order",
+            "message": "未找到匹配的退款处理中订单（可能已结算或不属本实例）",
+        }
+
+    ok, msg = settle_refund(
+        order,
+        actor="paypal_webhook",
+        source="webhook",
+        refund_id=refund_id,
+    )
+    logger.info(
+        "refund webhook settle: order=%s refund_id=%s ok=%s msg=%s",
+        order.order_id, refund_id, ok, msg,
+    )
+    return {
+        "ok": ok,
+        "order_id": order.order_id,
+        "status": order.status.value,
+        "refund_id": refund_id,
+        "message": msg,
+    }
+
+
+@router.post("/refund/reconcile")
+async def paypal_refund_reconcile():
+    """手动触发退款对账：扫描 refund_pending 订单，向 PayPal 核验真实终态后结算。
+
+    对账任务的 HTTP 入口（生产用 cron / scheduler 定时调；这里暴露成端点便于
+    演示与人工兜底）。返回结算成功数，未到账 / 查询失败的订单保持 refund_pending。
+    """
+    from app.services.group_purchase.order_lifecycle import reconcile_pending_refunds
+
+    settled = reconcile_pending_refunds()
+    return {
+        "ok": True,
+        "settled": settled,
+        "message": f"退款对账完成，结算 {settled} 笔",
     }

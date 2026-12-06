@@ -113,6 +113,30 @@ class Settings(BaseSettings):
     paypal_return_url: str = "http://localhost:8000/api/v1/paypal/callback"
     paypal_cancel_url: str = "http://localhost:8000/api/v1/paypal/cancel"
 
+    # ---------- 退款结算语义（逆向资金流，2026-12-06）----------
+    # PayPal 退款是异步的：POST refund 返回 200 + refund_id 只代表「已受理」，
+    # 不代表资金已真正退回买家（PayPal 侧有异步审核）。两种结算语义：
+    #   immediate —— refund_order 受理后在同一进程内立刻 settle_refund 确认终态。
+    #                仅供 demo / sandbox：沙盒 webhook 常不可靠，停在 refund_pending
+    #                会让演示卡死在中间态。
+    #   async     —— 受理后停在 refund_pending，由退款 webhook / 定时对账任务调用
+    #                settle_refund 核验 PayPal 真实终态后再迁 refunded|paid。生产标准。
+    # 生产部署务必设 REFUND_SETTLEMENT=async。
+    refund_settlement: str = "immediate"
+
+    # ---------- 退款 webhook 验签（生产上线阻塞项，2026-12-06）----------
+    # 退款 webhook /paypal/refund/webhook 默认放行（demo / 现有测试兼容）。
+    # 生产上线必须：
+    #   1. 在 PayPal Developer Dashboard 为该 webhook 创建订阅，拿到 webhook id
+    #      填 PAYPAL_WEBHOOK_ID；
+    #   2. 设 PAYPAL_WEBHOOK_VERIFY=true —— 端点会用 PayPal
+    #      /v1/notifications/verify-webhook-signature 校验 transmission 签名；
+    #   3. 验签失败直接 401，只信验签通过后的 payload。
+    # 不设 webhook_id / verify=false 时端点放行，但纵深防御仍在：结算前必向 PayPal
+    # 二次查证真实终态，伪造回调最多触发一次无害查询，资损为零。
+    paypal_webhook_id: str = ""
+    paypal_webhook_verify: bool = False
+
     # ---------- 前端地址（PayPal 回跳后浏览器落地页）----------
     # 必须与 apps/web 的 dev 端口一致（package.json: vite --port 3000）。
     # 前端落地页地址（PayPal 批准/取消后浏览器跳转目标）。

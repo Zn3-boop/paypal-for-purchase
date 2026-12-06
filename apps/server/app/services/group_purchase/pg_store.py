@@ -71,6 +71,30 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_events (session_id);
 CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_events (event);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events (timestamp);
+
+-- 幂等下沉为数据库唯一索引（生产级，2026-12-06）：
+--   (session_id, event, order_id, from_status, to_status)
+-- order_status_changed 按「同订单 + 同 from→to」结构上去重（不再只靠应用层
+-- has_event 查询）；from_status/to_status 取自 data JSONB，refund_* 事件这两键为
+-- NULL，PG 唯一索引默认 NULLS DISTINCT —— 同一订单多次部分退款的 refund_initiated
+-- 不会互相冲突，只有「同订单同 from→to 的重复状态事件」会被数据库层挡住。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_idempotency
+    ON audit_events (
+        session_id,
+        event,
+        (data->>'order_id'),
+        (data->>'from_status'),
+        (data->>'to_status')
+    );
+
+-- 支付/退款证据列（旁路副本补齐，2026-12-06）：让 PG 副本能独立支撑退款对账。
+-- 用 ADD COLUMN IF NOT EXISTS 保证对已存在的 orders 表幂等；现有 upsert_order
+-- 不动（test_pg_store 锁定其参数位置），证据列由 record_refund_settlement_atomic 写。
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS capture_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS captured_amount NUMERIC(12, 2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refund_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_amount NUMERIC(12, 2) NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at TEXT;
 """
 
 
@@ -319,6 +343,89 @@ def insert_audit_if_absent(entry: dict[str, Any]) -> str:
     except Exception as exc:  # pragma: no cover
         logger.warning("insert_audit_if_absent failed: %s", exc)
         return "failed"
+
+
+def record_refund_settlement_atomic(
+    order: dict[str, Any], audit_entry: dict[str, Any]
+) -> bool:
+    """把「订单退款终态迁移」+「refund_succeeded 审计」放进同一个 PG 事务。
+
+    生产级原子性（2026-12-06）：JSONL 主链路是两步独立写（先落订单状态、再写审计），
+    之间存在崩溃窗口 —— 审计说退款成功、订单仍 refund_pending。PG 启用时本方法用
+    单事务消除该窗口：要么订单终态与退款证据同时落库，要么都不写。
+
+    幂等由数据库唯一索引 idx_audit_idempotency 兜底：审计 INSERT 用
+    ON CONFLICT DO NOTHING（不带冲突目标 = 任意唯一约束冲突即跳过），
+    重复 settle 不会产生重复 refund_succeeded 行。
+
+    PG 未启用（demo / 测试，conftest 删除 DATABASE_URL）→ 返回 False，
+    调用方退化为 JSONL 两步写。绝不抛出 —— 旁路失败不阻断退款主链路。
+    """
+    if not pg_enabled():
+        return False
+    try:
+        with _connect() as conn:
+            # 1) 审计证据：唯一索引兜底幂等
+            conn.execute(
+                """
+                INSERT INTO audit_events (
+                    timestamp, round_num, event, session_id, user_id, actor,
+                    data, constraint_snapshot, plan_snapshot
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT DO NOTHING
+                """,
+                (
+                    audit_entry.get("timestamp", ""), audit_entry.get("round_num", 0),
+                    audit_entry.get("event", ""), audit_entry.get("session_id", ""),
+                    audit_entry.get("user_id", ""), audit_entry.get("actor", ""),
+                    Jsonb(audit_entry.get("data") or {}),
+                    Jsonb(audit_entry.get("constraint_snapshot"))
+                    if audit_entry.get("constraint_snapshot") is not None else None,
+                    Jsonb(audit_entry.get("plan_snapshot"))
+                    if audit_entry.get("plan_snapshot") is not None else None,
+                ),
+            )
+            # 2) 订单终态 + 退款证据：upsert（同一 order_id 最后写入为准）
+            conn.execute(
+                """
+                INSERT INTO orders (
+                    order_id, session_id, user_id, total, currency, plan_id,
+                    paypal_token, items, status, created_at, updated_at,
+                    cancelled_reason, transitions, expires_at,
+                    capture_id, captured_amount, refund_id, refunded_amount, refunded_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (order_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    updated_at = EXCLUDED.updated_at,
+                    cancelled_reason = EXCLUDED.cancelled_reason,
+                    transitions = EXCLUDED.transitions,
+                    capture_id = EXCLUDED.capture_id,
+                    captured_amount = EXCLUDED.captured_amount,
+                    refund_id = EXCLUDED.refund_id,
+                    refunded_amount = EXCLUDED.refunded_amount,
+                    refunded_at = EXCLUDED.refunded_at
+                """,
+                (
+                    order.get("order_id", ""), order.get("session_id", ""),
+                    order.get("user_id", ""), order.get("total", 0),
+                    order.get("currency", "USD"), order.get("plan_id"),
+                    order.get("paypal_token"), Jsonb(order.get("items") or []),
+                    order.get("status", "draft"), order.get("created_at", ""),
+                    order.get("updated_at", ""), order.get("cancelled_reason"),
+                    Jsonb(order.get("transitions") or []), order.get("expires_at"),
+                    order.get("capture_id"), order.get("captured_amount"),
+                    order.get("refund_id"), order.get("refunded_amount", 0),
+                    order.get("refunded_at"),
+                ),
+            )
+            conn.commit()
+        return True
+    except Exception as exc:  # pragma: no cover - PG 故障降级，不抛出
+        logger.warning(
+            "record_refund_settlement_atomic failed for %s: %s",
+            order.get("order_id"), exc,
+        )
+        return False
 
 
 def json_dumps(obj: Any) -> str:

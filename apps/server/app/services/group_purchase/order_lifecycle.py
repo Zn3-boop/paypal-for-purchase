@@ -1011,12 +1011,43 @@ def refund_order(
         )
         return False, msg
 
-    # 2) 调用 PayPal 退款 API（失败不代表没扣款，订单回到 paid 可重试）
+    # 2) 调用 PayPal 退款 API —— 受理（200 + refund_id）≠ 到账。
+    #    本地状态停在 refund_pending，终态迁移与金额累加统一交给 settle_refund
+    #    （确认 PayPal 真实终态后进行），避免「提交即成功」的假象。
     api = refund_api or _default_refund_api
     try:
         result = api(capture_id, refund_amount, order.currency)
     except Exception as exc:
-        failure_reason = f"PayPal 退款失败:{type(exc).__name__}: {exc}"
+        failure_reason = f"PayPal 退款调用失败:{type(exc).__name__}: {exc}"
+        # 网络/超时/5xx：无法确定 PayPal 是否已受理。绝不凭「本地没拿到 refund_id」
+        # 就回退 paid —— 资金可能已退。走补偿闭环：查该 capture 的退款列表核对。
+        accepted = _probe_remote_refund_accepted(order, capture_id)
+        if accepted is not None:
+            accepted_amount = float(accepted.get("amount") or refund_amount)
+            log_refund_event(
+                session_id=order.session_id,
+                user_id=order.user_id,
+                actor=actor,
+                event="refund_initiated",
+                order_id=order.order_id,
+                amount=accepted_amount,
+                capture_id=capture_id,
+                refund_id=str(accepted.get("refund_id") or ""),
+                refunded_total=round(
+                    float(order.refunded_amount or 0.0) + accepted_amount, 2
+                ),
+                reason="补偿核对:本地退款调用异常，但 PayPal 已受理退款，转入结算",
+                partial=partial,
+            )
+            ok, settle_msg = settle_refund(
+                order,
+                actor=actor,
+                source="reconcile_probe",
+                refund_detail=accepted,
+                refund_amount=refund_amount,
+            )
+            return ok, settle_msg or failure_reason
+        # 确认未受理（或查询失败）→ 回退 paid（资金仍在，可再次申请）+ 留 refund_failed
         log_refund_event(
             session_id=order.session_id,
             user_id=order.user_id,
@@ -1028,7 +1059,6 @@ def refund_order(
             reason=failure_reason,
             partial=partial,
         )
-        # 退款被拒/失败 → 回到 paid（资金仍在，可再次申请）
         transition_order(
             order,
             OrderStatus.PAID,
@@ -1036,69 +1066,41 @@ def refund_order(
             reason=failure_reason,
             reason_code="refund_failed",
         )
-        return False, failure_reason
+        return (
+            False,
+            failure_reason
+            + "；PayPal 确认未受理退款，已回退 paid（资金仍在，可再次申请）",
+        )
 
     refund_id = str((result or {}).get("refund_id") or "")
-    total_refunded = round(float(order.refunded_amount or 0.0) + refund_amount, 2)
 
-    # 3) 记录逆向流水证据（refund_id 是对账键），再迁移终态
-    order.refund_id = refund_id or order.refund_id
-    order.refunded_amount = total_refunded
-    order.refunded_at = datetime.now(timezone.utc).isoformat()
+    # 3) 受理证据：refund_id 落到订单（逆向对账业务键）。这只代表「PayPal 已受理」，
+    #    不代表资金到账 —— 终态迁移与金额累加在 settle_refund 确认真实终态后进行。
+    if refund_id:
+        order.refund_id = refund_id
+        _save(order)
 
-    if partial:
-        # 部分退款：钱退了一部分，但订单仍在 paid（剩余可退金额继续由守卫控制）。
-        # 生产若要展示「部分退款」语义，可再加 partially_refunded 状态分支。
-        target = OrderStatus.PAID
-        reason_code = "partial_refund_completed"
-        shift_reason = (
-            f"部分退款完成 {refund_amount:.2f}（累计已退 {total_refunded:.2f} / "
-            f"原支付 {paid_amount:.2f}），剩余可退 "
-            f"{round(paid_amount - total_refunded, 2):.2f}"
-        )
-    else:
-        target = OrderStatus.REFUNDED
-        reason_code = "refund_succeeded"
-        shift_reason = f"退款完成 {refund_amount:.2f}，refund_id={refund_id or 'N/A'}"
-
-    # transition_order 内部写 order_status_changed 审计（from=refund_pending），
-    # 因此这里不再重复记状态事件，只补一条资金流事件 refund_succeeded。
-    ok, shift_msg = transition_order(
-        order,
-        target,
-        actor=actor,
-        reason=shift_reason,
-        reason_code=reason_code,
-    )
-    if not ok:
-        log_refund_event(
-            session_id=order.session_id,
-            user_id=order.user_id,
+    # 4) 结算语义分派（三个入口收敛到 settle_refund）：
+    #    immediate（demo/sandbox）—— 同进程内联 settle，把刚拿到的 PayPal result 作为
+    #                               已确认终态直接结算，行为等价旧「即时落 refunded」。
+    #    async（生产）           —— 受理即止，停在 refund_pending，等退款 webhook /
+    #                               定时对账核验 PayPal 终态后再结算。
+    if get_refund_settlement_mode() == "immediate":
+        ok, settle_msg = settle_refund(
+            order,
             actor=actor,
-            event="refund_failed",
-            order_id=order.order_id,
-            amount=refund_amount,
-            capture_id=capture_id,
+            source="inline_settlement",
             refund_id=refund_id,
-            reason=f"退款已受理但状态迁移失败:{shift_msg}",
-            partial=partial,
+            refund_detail=result,
+            refund_amount=refund_amount,
         )
-        return False, shift_msg
+        return ok, settle_msg
 
-    log_refund_event(
-        session_id=order.session_id,
-        user_id=order.user_id,
-        actor=actor,
-        event="refund_succeeded",
-        order_id=order.order_id,
-        amount=refund_amount,
-        capture_id=capture_id,
-        refund_id=refund_id,
-        refunded_total=total_refunded,
-        reason=shift_reason,
-        partial=partial,
+    return (
+        True,
+        f"退款已受理（refund_id={refund_id or 'N/A'}），"
+        "等待 PayPal 终态核验（webhook/对账）后结算",
     )
-    return True, shift_reason
 
 
 # ============================================================
@@ -1188,5 +1190,262 @@ def probe_remote_state(order: OrderRecord) -> dict[str, Any]:
         detail=hint,
     )
     return result
+
+
+# ============================================================
+# 退款结算（settlement）：受理 ≠ 到账，终态迁移统一入口
+#   三个入口收敛到 settle_refund：
+#     1. inline  —— refund_order 在 immediate 模式下同进程内联调用
+#     2. webhook —— 退款 webhook 核验 PayPal 终态后调用
+#     3. 对账任务 —— reconcile_pending_refunds 扫描 refund_pending 后调用
+# ============================================================
+
+
+def get_refund_settlement_mode() -> str:
+    """退款结算语义开关：immediate（demo 内联结算）| async（生产等 webhook/对账）。
+
+    优先读环境变量（测试可 monkeypatch / 部署可覆盖），回退集中配置，默认 immediate
+    （demo/sandbox：沙盒 webhook 常不可靠，停在 refund_pending 会让演示卡死）。
+    """
+    raw = os.getenv("REFUND_SETTLEMENT", "").strip().lower()
+    if raw in ("immediate", "async"):
+        return raw
+    try:
+        from app.core.config import get_settings
+
+        value = (get_settings().refund_settlement or "").strip().lower()
+    except Exception:
+        value = ""
+    return value if value in ("immediate", "async") else "immediate"
+
+
+def _probe_remote_refund_accepted(
+    order: OrderRecord, capture_id: str
+) -> dict[str, Any] | None:
+    """API 异常后向 PayPal 查该 capture 的退款列表，核对是否已实际受理。
+
+    「refund_initiated 有、refund_id 无」补偿闭环的查询落点：本地调用网络中断 /
+    进程崩溃拿不到 refund_id 时，绝不凭「本地没拿到」就断定未退款 —— 资金可能已退。
+    返回匹配的 COMPLETED 退款详情（dict），未受理 / 查询失败返回 None。
+    """
+    if not capture_id:
+        return None
+    try:
+        from app.services.paypal_gateway import get_paypal_gateway
+
+        refunds = get_paypal_gateway().list_capture_refunds(capture_id)
+    except Exception as exc:
+        logger.warning("probe capture refunds failed for %s: %s", order.order_id, exc)
+        return None
+    for item in refunds or []:
+        if str(item.get("status") or "").upper() == "COMPLETED":
+            return item
+    return None
+
+
+def _atomic_refund_persist(order: OrderRecord, audit_entry: Any) -> None:
+    """PG 启用时把「订单退款终态 + refund_succeeded 审计」原子落库。
+
+    消除崩溃窗口：JSONL 主链路已在 transition_order（订单）与 log_refund_event
+    （审计）分别落盘；这里只补 PG 旁路副本的原子性，让副本里状态与证据同事务可见。
+    PG 未启用（demo/测试）为 no-op。
+    """
+    try:
+        from app.services.group_purchase.pg_store import (
+            record_refund_settlement_atomic,
+        )
+    except Exception:
+        return
+    try:
+        record_refund_settlement_atomic(order.to_dict(), audit_entry.to_dict())
+    except Exception as exc:
+        logger.warning("atomic refund persist failed for %s: %s", order.order_id, exc)
+
+
+def settle_refund(
+    order: OrderRecord,
+    *,
+    actor: str,
+    source: str,
+    refund_id: str = "",
+    refund_amount: float | None = None,
+    refund_detail: dict[str, Any] | None = None,
+    query_api: Callable[[str], dict[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """退款终态结算：核验 PayPal 真实终态后迁移 refund_pending → refunded|paid。
+
+    这是 inline / webhook / 对账三个入口的**唯一收敛点**：
+      - refund_detail 提供（inline 内联刚拿到 API result）→ 直接采信；
+      - 否则按 refund_id 向 PayPal 查询退款详情（webhook / 对账）。
+
+    异步语义：PayPal status != COMPLETED 视为「未到账」，保持 refund_pending 继续等
+    （受理 ≠ 到账）。只有确认 COMPLETED 才累加 refunded_amount、迁移终态、写
+    refund_succeeded，并在 PG 启用时原子落库。
+
+    幂等：已 refunded / 已按部分退款回 paid → 直接成功跳过，不重复迁移或记账。
+    """
+    from app.services.group_purchase.audit_log import log_refund_event
+
+    if order.status == OrderStatus.REFUNDED:
+        return True, "订单已全额退款（settle 幂等跳过）"
+    if order.status == OrderStatus.PAID:
+        return True, "订单已按部分退款回到 paid（settle 幂等跳过）"
+    if order.status != OrderStatus.REFUND_PENDING:
+        return (
+            False,
+            f"无法结算:订单状态为 {order.status.value}，只有 refund_pending 可结算",
+        )
+
+    # 确定退款详情：优先调用方传入（inline），否则按 refund_id 查 PayPal（webhook/对账）
+    detail = refund_detail
+    if detail is None and refund_id:
+        try:
+            if query_api is not None:
+                detail = query_api(refund_id)
+            else:
+                from app.services.paypal_gateway import get_paypal_gateway
+
+                detail = get_paypal_gateway().get_refund(refund_id)
+        except Exception as exc:
+            return False, f"查询 PayPal 退款终态失败:{type(exc).__name__}: {exc}"
+    if detail is None:
+        return False, "无法结算:缺少 refund_id 且未提供退款详情，无法核验 PayPal 终态"
+
+    remote_status = str((detail or {}).get("status") or "").upper()
+    rid = str((detail or {}).get("refund_id") or refund_id or "")
+    # PayPal 未到账（受理 ≠ 到账）→ 不结算，保持 refund_pending 继续等待
+    if remote_status and remote_status != "COMPLETED":
+        return (
+            False,
+            f"退款未到账（PayPal status={remote_status}），保持 refund_pending 继续等待",
+        )
+
+    # 金额：优先 PayPal 返回的实退金额，回退调用方传入
+    amount = refund_amount
+    if (detail or {}).get("amount"):
+        try:
+            amount = float(detail["amount"])
+        except (TypeError, ValueError):
+            pass
+    if amount is None or amount <= 0:
+        return False, "无法结算:退款金额缺失或非法，拒绝落终态"
+
+    paid_amount = _paid_amount(order)
+    total_refunded = round(float(order.refunded_amount or 0.0) + amount, 2)
+    capture_id = order.capture_id or ""
+    partial = _amount_to_cents(total_refunded) < _amount_to_cents(paid_amount)
+
+    # 更新退款证据（transition_order 内部 _save 会一并落盘）
+    order.refund_id = rid or order.refund_id
+    order.refunded_amount = total_refunded
+    order.refunded_at = datetime.now(timezone.utc).isoformat()
+
+    if partial:
+        target = OrderStatus.PAID
+        reason_code = "partial_refund_completed"
+        shift_reason = (
+            f"部分退款到账 {amount:.2f}（累计已退 {total_refunded:.2f} / "
+            f"原支付 {paid_amount:.2f}），剩余可退 "
+            f"{round(paid_amount - total_refunded, 2):.2f}（settle via {source}）"
+        )
+    else:
+        target = OrderStatus.REFUNDED
+        reason_code = "refund_succeeded"
+        shift_reason = (
+            f"退款到账 {amount:.2f}，refund_id={rid or 'N/A'}（settle via {source}）"
+        )
+
+    ok, shift_msg = transition_order(
+        order,
+        target,
+        actor=actor,
+        reason=shift_reason,
+        reason_code=reason_code,
+    )
+    if not ok:
+        log_refund_event(
+            session_id=order.session_id,
+            user_id=order.user_id,
+            actor=actor,
+            event="refund_failed",
+            order_id=order.order_id,
+            amount=amount,
+            capture_id=capture_id,
+            refund_id=rid,
+            reason=f"退款已到账但状态迁移失败:{shift_msg}",
+            partial=partial,
+        )
+        return False, shift_msg
+
+    # transition_order 已写 order_status_changed 审计（from=refund_pending），
+    # 这里只补资金流事件 refund_succeeded（refund_id 是逆向对账业务键）。
+    entry = log_refund_event(
+        session_id=order.session_id,
+        user_id=order.user_id,
+        actor=actor,
+        event="refund_succeeded",
+        order_id=order.order_id,
+        amount=amount,
+        capture_id=capture_id,
+        refund_id=rid,
+        refunded_total=total_refunded,
+        reason=shift_reason,
+        partial=partial,
+    )
+    # PG 启用时把订单终态 + refund_succeeded 审计放进同一事务（消除崩溃窗口）
+    _atomic_refund_persist(order, entry)
+    return True, shift_reason
+
+
+def reconcile_pending_refunds(
+    *, query_api: Callable[[str], dict[str, Any]] | None = None
+) -> int:
+    """对账任务：扫描 refund_pending 订单，向 PayPal 核验真实终态后 settle。
+
+    补偿闭环入口（可挂在启动对账 / 定时任务 / 手动触发）：
+      - 有 refund_id → 按 id 查 PayPal 退款详情核验；
+      - refund_initiated 有但 refund_id 无 → 查 capture 退款列表核对是否已实际退款。
+    返回成功结算的订单数。查询失败 / 未到账的订单保持 refund_pending（不假装成功）。
+    """
+    with _orders_lock:
+        pending = [
+            o for o in _orders.values() if o.status == OrderStatus.REFUND_PENDING
+        ]
+
+    settled = 0
+    for order in pending:
+        rid = order.refund_id or ""
+        detail: dict[str, Any] | None = None
+        if rid:
+            try:
+                if query_api is not None:
+                    detail = query_api(rid)
+                else:
+                    from app.services.paypal_gateway import get_paypal_gateway
+
+                    detail = get_paypal_gateway().get_refund(rid)
+            except Exception as exc:
+                logger.warning(
+                    "reconcile get_refund failed for %s: %s", order.order_id, exc
+                )
+                continue
+        else:
+            # refund_id 缺失：查 capture 退款列表，核对 PayPal 是否已实际退款
+            detail = _probe_remote_refund_accepted(order, order.capture_id or "")
+            if detail is None:
+                continue
+            rid = str(detail.get("refund_id") or "")
+
+        ok, _msg = settle_refund(
+            order,
+            actor="reconcile_task",
+            source="reconcile_task",
+            refund_id=rid,
+            refund_detail=detail,
+            query_api=query_api,
+        )
+        if ok:
+            settled += 1
+    return settled
 
 

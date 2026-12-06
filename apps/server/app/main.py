@@ -48,6 +48,16 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         print(f"[on-reconcile] Skipped: {exc}")
     try:
+        # 逆向资金流对账（2026-12-06）：扫描 refund_pending 订单，向 PayPal 核验
+        # 真实终态后结算。受理 ≠ 到账，async 生产语义下退款停在 refund_pending，
+        # 靠本任务 + 退款 webhook + inline settle 三入口之一推进到 refunded|paid。
+        from app.services.group_purchase.order_lifecycle import reconcile_pending_refunds
+        settled = reconcile_pending_refunds()
+        if settled:
+            print(f"[on-reconcile] Settled {settled} refund_pending order(s) from PayPal")
+    except Exception as exc:
+        print(f"[on-reconcile-refunds] Skipped: {exc}")
+    try:
         from app.services.group_purchase.session_state import load_sessions_from_disk
 
         restored = load_sessions_from_disk()
@@ -68,7 +78,41 @@ async def lifespan(app: FastAPI):
         )
     except Exception as exc:
         print(f"[on-startup] Pending payment restore skipped: {exc}")
+
+    # 定时逆向对账调度器（2026-12-06）：async 生产语义下退款停在 refund_pending，
+    # 靠 webhook + 本定时对账 + inline settle 三入口之一推进到 refunded|paid。
+    # 循环兜底：每 REFUND_RECONCILE_INTERVAL 秒（默认 300s）扫一次 refund_pending，
+    # 向 PayPal 核验真实终态后结算。asyncio.to_thread 包同步对账函数，不阻塞事件循环。
+    # webhook 丢了 / PayPal 回调延迟时，这条循环保证退款最终收敛，不永久卡 pending。
+    refund_reconcile_task = None
+    try:
+        interval = float(os.getenv("REFUND_RECONCILE_INTERVAL", "300"))
+
+        async def _refund_reconcile_loop() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    from app.services.group_purchase.order_lifecycle import (
+                        reconcile_pending_refunds,
+                    )
+
+                    settled = await asyncio.to_thread(reconcile_pending_refunds)
+                    if settled:
+                        print(
+                            f"[refund-reconcile] Settled {settled} refund_pending order(s)"
+                        )
+                except Exception as exc:  # 单轮失败不终止循环，下轮重试
+                    print(f"[refund-reconcile] Cycle skipped: {exc}")
+
+        refund_reconcile_task = asyncio.create_task(_refund_reconcile_loop())
+    except Exception as exc:
+        print(f"[refund-reconcile] Scheduler disabled: {exc}")
+
     yield
+
+    # shutdown：干净取消后台对账循环，避免事件循环关闭时残留 task 告警
+    if refund_reconcile_task is not None:
+        refund_reconcile_task.cancel()
 
 
 app = FastAPI(

@@ -258,6 +258,105 @@ class PayPalGateway:
         assert last_error is not None
         raise last_error
 
+    def get_refund(self, refund_id: str) -> dict:
+        """查询单笔退款详情（GET /v2/payments/refunds/{refund_id}）。
+
+        退款是异步的：受理（201 + refund_id）≠ 到账。settle 阶段用它确认
+        PayPal 侧真实终态（status=COMPLETED 才算资金真正退回买家）。
+        """
+        access_token = self._get_access_token()
+        url = f"{self.base_url}/v2/payments/refunds/{refund_id}"
+        headers = {"Authorization": f"Bearer {access_token}"}
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode())
+        amount = (result.get("amount") or {}).get("value")
+        return {
+            "refund_id": result.get("id", refund_id),
+            "status": result.get("status", ""),
+            "amount": float(amount) if amount else 0.0,
+            "currency": (result.get("amount") or {}).get("currency_code", "USD"),
+            "capture_id": result.get("capture_id") or "",
+        }
+
+    def list_capture_refunds(self, capture_id: str) -> list[dict]:
+        """列出某个 capture 下的全部退款（GET /v2/payments/captures/{id}/refunds）。
+
+        补偿闭环的核心查询：refund_initiated 有、refund_id 无（网络中断 /
+        进程崩溃导致本地没拿到 refund_id）时，主动查 PayPal 这个 capture
+        实际产生了哪些退款，核对是否已经真实退款，再修正本地状态。
+        """
+        access_token = self._get_access_token()
+        url = f"{self.base_url}/v2/payments/captures/{capture_id}/refunds"
+        headers = {"Authorization": f"Bearer {access_token}"}
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode())
+        refunds: list[dict] = []
+        for item in result.get("refunds") or []:
+            amount = (item.get("amount") or {}).get("value")
+            refunds.append({
+                "refund_id": item.get("id", ""),
+                "status": item.get("status", ""),
+                "amount": float(amount) if amount else 0.0,
+                "currency": (item.get("amount") or {}).get("currency_code", "USD"),
+            })
+        return refunds
+
+    def verify_webhook_signature(
+        self, raw_body: bytes, headers: dict, webhook_id: str
+    ) -> tuple[bool, str]:
+        """校验 PayPal webhook 签名（POST /v1/notifications/verify-webhook-signature）。
+
+        生产验签标准：把回调带的 transmission 头 + webhook_id + 原始 body 交给
+        PayPal 服务端校验，只有 verification_status == "SUCCESS" 才信这个 payload。
+        用 API 校验而非本地验证书链，避免自己解析/缓存 PayPal 证书。
+
+        返回 (verified, status)：verified=True 仅当 verification_status=SUCCESS。
+        raw_body 必须是 PayPal 发来的**原始字节**（不能先 json.loads 再重新序列化，
+        否则签名对不上）；webhook_id 来自 PAYPAL_WEBHOOK_ID 配置。
+        """
+        access_token = self._get_access_token()
+        url = f"{self.base_url}/v1/notifications/verify-webhook-signature"
+
+        def _hdr(name: str) -> str:
+            # FastAPI headers 大小写不敏感，但为稳妥两种形式都查
+            return headers.get(name) or headers.get(name.lower()) or ""
+
+        try:
+            event = json.loads(raw_body.decode())
+        except Exception as exc:
+            return False, f"invalid_body: {type(exc).__name__}"
+
+        body = {
+            "auth_algo": _hdr("paypal-auth-algo"),
+            "cert_url": _hdr("paypal-cert-url"),
+            "transmission_id": _hdr("paypal-transmission-id"),
+            "transmission_sig": _hdr("paypal-transmission-sig"),
+            "transmission_time": _hdr("paypal-transmission-time"),
+            "webhook_id": webhook_id,
+            "webhook_event": event,
+        }
+        req_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        }
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode(), headers=req_headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                result = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            logger.error("verify webhook signature API error: %s", e.read().decode())
+            return False, f"verify_api_error: {e.code}"
+        except Exception as exc:
+            logger.error("verify webhook signature failed: %s", exc)
+            return False, f"verify_error: {type(exc).__name__}"
+
+        status = result.get("verification_status", "")
+        return status == "SUCCESS", status
+
     # 语义别名：调用方按「退款」理解更自然
     refund = refund_capture
 
