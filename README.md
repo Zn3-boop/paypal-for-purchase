@@ -31,6 +31,10 @@ real PayPal status and migrates to `refunded|paid` **only** on `status=COMPLETED
   settling — a forged callback triggers at most one harmless query, zero financial loss.
 - **Compensation loop**: if the refund API call fails/crashes before we capture `refund_id`,
   we probe PayPal's refund list for that capture — never blindly revert to `paid`.
+- **Reconciliation scans PostgreSQL**: the scheduled reconcile job queries PG for
+  `refund_pending` orders (an indexed query, not a full in-memory scan), degrading
+  gracefully to the in-memory/JSONL scan when PG is unavailable — storage evolves
+  toward production shape while the zero-dependency demo is preserved.
 
 Verified against **real PayPal sandbox** (refund `2S712513YF487390X`, $16.00 settled) and
 **real PostgreSQL 18** (6/6 integration tests). Full design, tests and honest trade-offs:
